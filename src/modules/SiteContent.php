@@ -330,10 +330,108 @@ class SiteContent
             }
         }
 
+        // ── картинки сайта со спрятанным кодом (PHP или скрипт внутри файла-изображения) ──
+        self::hiddenCodeInImages($html, $res['url'], $pageHost, $f);
+
         if (!$f->hasIssues()) {
             $f->add('content_ok');
         }
         return ['status' => 'done'];
+    }
+
+    /**
+     * Скачивает картинки своего сайта, на которые ссылается страница, и ищет внутри серверный код или скрипт.
+     * Так выглядят следы атаки на загрузку файлов: «картинку» с PHP заливают через форму, аватар или конструктор,
+     * а потом пытаются заставить сервер её выполнить. Короткий маркер «<?=» не ищем: он случайно встречается в байтах фото.
+     */
+    private static function hiddenCodeInImages($html, $pageUrl, $pageHost, Findings $f)
+    {
+        $bare = preg_replace('~^www\.~', '', $pageHost);
+        $cands = [];
+        $take = function ($u) use (&$cands, $pageUrl, $bare) {
+            $u = html_entity_decode(trim($u), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            if ($u === '' || stripos($u, 'data:') === 0) {
+                return;
+            }
+            $abs = Http::absolute($pageUrl, $u);
+            $p = $abs ? parse_url($abs) : null;
+            if (!$p || empty($p['host']) || empty($p['path'])) {
+                return;
+            }
+            $h = preg_replace('~^www\.~', '', strtolower($p['host']));
+            // только свой сайт и его поддомены: чужие CDN и счётчики не проверяем
+            if ($h !== $bare && substr($h, -strlen('.' . $bare)) !== '.' . $bare) {
+                return;
+            }
+            if (!preg_match('~\.(jpe?g|png|gif|webp|ico|bmp)$~i', $p['path'])) {
+                return;
+            }
+            $abs = preg_replace('~#.*$~', '', $abs);
+            $cands[$abs] = preg_match('~(upload|avatar|user|media|files?|quiz|form|attach|photo)~i', $p['path']) ? 0 : 1;
+        };
+        if (preg_match_all('~<(?:img|source|input)\b[^>]*>~i', $html, $tags)) {
+            foreach ($tags[0] as $tag) {
+                if (preg_match_all('~\b(?:src|data-src|data-lazy-src|data-original)\s*=\s*["\']([^"\']+)~i', $tag, $m)) {
+                    foreach ($m[1] as $u) {
+                        $take($u);
+                    }
+                }
+                if (preg_match_all('~\b(?:srcset|data-srcset)\s*=\s*["\']([^"\']+)~i', $tag, $m)) {
+                    foreach ($m[1] as $set) {
+                        foreach (explode(',', $set) as $item) {
+                            $take(preg_replace('~\s.*$~s', '', trim($item)));
+                        }
+                    }
+                }
+            }
+        }
+        if (preg_match_all('~<link\b[^>]*\brel\s*=\s*["\']?[^"\'>]*icon[^>]*>~i', $html, $tags)) {
+            foreach ($tags[0] as $tag) {
+                if (preg_match('~\bhref\s*=\s*["\']([^"\']+)~i', $tag, $m)) {
+                    $take($m[1]);
+                }
+            }
+        }
+        if (preg_match_all('~<meta\b[^>]*\b(?:property|name)\s*=\s*["\'](?:og:image|twitter:image)["\'][^>]*>~i', $html, $tags)) {
+            foreach ($tags[0] as $tag) {
+                if (preg_match('~\bcontent\s*=\s*["\']([^"\']+)~i', $tag, $m)) {
+                    $take($m[1]);
+                }
+            }
+        }
+        if (preg_match_all('~url\(\s*["\']?([^"\')\s]+)~i', $html, $m)) {
+            foreach ($m[1] as $u) {
+                $take($u);
+            }
+        }
+        if (!$cands) {
+            return;
+        }
+        asort($cands); // сначала загрузки пользователей: аватары, файлы форм, медиатека
+        $reqs = [];
+        foreach (array_slice(array_keys($cands), 0, 30) as $i => $u) {
+            $reqs[$i] = [$u, ['max_body' => 3000000, 'timeout' => 8, 'headers' => ['Accept: image/*,*/*;q=0.5']]];
+        }
+        $hits = [];
+        foreach (Http::multi($reqs, 6) as $i => $r) {
+            if ($r['error'] || $r['status'] !== 200 || $r['body'] === '') {
+                continue;
+            }
+            $b = $r['body'];
+            $what = null;
+            if (preg_match('~<\?php[\s(]|<\?=\s*\$_(?:GET|POST|REQUEST|COOKIE|SERVER)~i', $b)) {
+                $what = 'PHP';
+            } elseif (preg_match('~<script[\s>]~i', $b)) {
+                $what = 'script';
+            }
+            if ($what) {
+                $p = parse_url($reqs[$i][0]);
+                $hits[] = $p['path'] . ' — ' . $what;
+            }
+        }
+        if ($hits) {
+            $f->add('img_hidden_code', ['count' => count($hits)], implode("\n", array_slice($hits, 0, 10)) . (count($hits) > 10 ? "\n… +" . (count($hits) - 10) : ''));
+        }
     }
 
     private static function debugFramework($body)

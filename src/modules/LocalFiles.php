@@ -9,11 +9,11 @@ use FuryShield\Sys;
 /** Локальный аудит: файлы в корне сайта. Только чтение, ничего не меняется. */
 class LocalFiles
 {
-    const MAX_ENTRIES = 60000;
+    const MAX_ENTRIES = 500000; // (1.3.2) основной предел — время: на больших серверах 60 000 объектов кончались за секунду
     const MAX_SECONDS = 14;
     const MAX_DEPTH = 10;
     const MAX_CODE_FILES = 8000;
-    const MAX_IMAGES = 3000;
+    const MAX_IMAGES = 20000;
 
     public static function run(array $t, Findings $f)
     {
@@ -185,12 +185,16 @@ class LocalFiles
                     $add('dotfiles', $rel);
                 }
                 if (!$isPhp) {
-                    // картинка в папке загрузок, внутри которой спрятан PHP-код
-                    if ($images < self::MAX_IMAGES && preg_match('~\.(jpe?g|png|gif|ico|webp|bmp)$~i', $name)
-                        && preg_match('~(^|/)(uploads?|userfiles|user_files|avatars|images?|media)/~i', $rel)) {
+                    // картинка, внутри которой спрятан PHP-код. Смотрим любые папки (загрузки бывают в assets/, quiz/ и т.п.)
+                    // и оба конца файла: код часто дописывают в хвост настоящей картинки
+                    if ($images < self::MAX_IMAGES && preg_match('~\.(jpe?g|png|gif|ico|webp|bmp)$~i', $name)) {
                         $images++;
+                        $sz = (int) @filesize($path);
                         $head = (string) @file_get_contents($path, false, null, 0, 16384);
-                        if (strpos($head, '<?php') !== false || preg_match('~<\?=\s*\$_~', $head)) {
+                        if ($sz > 32768) {
+                            $head .= "\n" . (string) @file_get_contents($path, false, null, $sz - 16384, 16384);
+                        }
+                        if (preg_match('~<\?php[\s(]|<\?=\s*\$_(?:GET|POST|REQUEST|COOKIE|SERVER)~i', $head)) {
                             $add('phpImage', $rel);
                         }
                     }
