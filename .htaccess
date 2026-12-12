@@ -1,0 +1,6 @@
+# FuryShield — защита служебных файлов (Apache)
+Options -Indexes
+<FilesMatch "^(config(\.local)?\.php|cli\.php|README\.md|LICENSE)$">
+  Require all denied
+</FilesMatch>
+RedirectMatch 404 ^.*/(src|lang|storage)/

@@ -1,0 +1,168 @@
+<?php
+namespace FuryShield\Modules;
+
+use FuryShield\Findings;
+use FuryShield\Http;
+
+/**
+ * Файлы и папки, которые не должны быть доступны из интернета.
+ * Каждая находка подтверждается содержимым ответа, а не только кодом 200,
+ * поэтому «мягкие 404» ложных срабатываний не дают.
+ */
+class SiteExposure
+{
+    public static function run(array $t, Findings $f)
+    {
+        $host = preg_replace('/^www\./', '', $t['host']);
+        $short = explode('.', $host)[0];
+
+        $text = function ($re) {
+            return function ($r) use ($re) {
+                return !self::looksHtml($r['body']) && preg_match($re, $r['body']);
+            };
+        };
+        $any = function ($re) {
+            return function ($r) use ($re) {
+                return (bool) preg_match($re, $r['body']);
+            };
+        };
+        $archive = function ($r) {
+            $b = $r['body'];
+            return strncmp($b, "PK\x03\x04", 4) === 0 || strncmp($b, "\x1f\x8b", 2) === 0
+                || strncmp($b, 'Rar!', 4) === 0 || strncmp($b, "7z\xBC\xAF", 4) === 0
+                || (strlen($b) > 262 && substr($b, 257, 5) === 'ustar');
+        };
+        $sql = $text('~^\s*(--|/\*|CREATE\s|INSERT\s|DROP\s|SET\s|USE\s|LOCK\s).{0,4000}(CREATE TABLE|INSERT INTO|DROP TABLE|MySQL dump|PostgreSQL database dump)~is');
+        $env = $text('~^\s*(?:#[^\n]*\n\s*)*[A-Z][A-Z0-9_]{2,}\s*=~');
+        $phpSrc = $any('~<\?php|DB_PASSWORD|\$db(?:pass|_pass|password)|[\'"]password[\'"]\s*=>~i');
+        $log = $text('~PHP (?:Warning|Fatal error|Notice|Deprecated|Parse error)|\[\d{2}-[A-Z][a-z]{2}-\d{4} |^\[\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\] \w+\.[A-Z]+:~m');
+        $listing = $any('~<title>\s*Index of /|<h1>\s*Index of /|Directory listing for /|\[To Parent Directory\]~i');
+
+        // [путь, id находки, проверка содержимого, только начало файла?]
+        $checks = [
+            ['/.git/HEAD', 'exp_git', $text('~^(ref: refs/|[0-9a-f]{40}\s*$)~'), false],
+            ['/.git/config', 'exp_git', $text('~\[core\]~'), false],
+            ['/.svn/entries', 'exp_svn', $text('~^\d+\s*$~m'), false],
+            ['/.svn/wc.db', 'exp_svn', $any('~^SQLite format 3~'), true],
+            ['/.hg/requires', 'exp_svn', $text('~^(revlogv1|store|dotencode|fncache)~m'), false],
+            ['/.env', 'exp_env', $env, false],
+            ['/.env.bak', 'exp_env', $env, false],
+            ['/.env.local', 'exp_env', $env, false],
+            ['/.env.production', 'exp_env', $env, false],
+            ['/.env.example', 'exp_devfiles', $env, false],
+            ['/.DS_Store', 'exp_dsstore', $any('~^\x00\x00\x00\x01Bud1~'), true],
+            ['/phpinfo.php', 'exp_phpinfo', $any('~phpinfo\(\)|<title>PHP \d+\.\d+\.\d+ - phpinfo~'), false],
+            ['/info.php', 'exp_phpinfo', $any('~phpinfo\(\)|<title>PHP \d+\.\d+\.\d+ - phpinfo~'), false],
+            ['/test.php', 'exp_phpinfo', $any('~phpinfo\(\)|<title>PHP \d+\.\d+\.\d+ - phpinfo~'), false],
+            ['/i.php', 'exp_phpinfo', $any('~phpinfo\(\)|<title>PHP \d+\.\d+\.\d+ - phpinfo~'), false],
+            ['/wp-config.php.bak', 'exp_config_bak', $phpSrc, false],
+            ['/wp-config.php~', 'exp_config_bak', $phpSrc, false],
+            ['/wp-config.php.old', 'exp_config_bak', $phpSrc, false],
+            ['/wp-config.old', 'exp_config_bak', $phpSrc, false],
+            ['/wp-config.txt', 'exp_config_bak', $phpSrc, false],
+            ['/config.php.bak', 'exp_config_bak', $phpSrc, false],
+            ['/config.php~', 'exp_config_bak', $phpSrc, false],
+            ['/configuration.php.bak', 'exp_config_bak', $phpSrc, false],
+            ['/bitrix/.settings.php.bak', 'exp_config_bak', $phpSrc, false],
+            ['/.htpasswd', 'exp_htpasswd', $text('~^[^:\s<]{1,64}:(\$apr1\$|\$2[aby]\$|\{SHA\}|\$\d\$|[A-Za-z0-9./]{13}\s*$)~m'), false],
+            ['/.vscode/sftp.json', 'exp_creds', $text('~"(password|passphrase|privateKeyPath)"\s*:~i'), false],
+            ['/sftp-config.json', 'exp_creds', $text('~"(password|host)"\s*:~i'), false],
+            ['/.ftpconfig', 'exp_creds', $text('~"(pass|password)"\s*:~i'), false],
+            ['/id_rsa', 'exp_creds', $text('~-----BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----~'), false],
+            ['/.ssh/id_rsa', 'exp_creds', $text('~-----BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----~'), false],
+            ['/.aws/credentials', 'exp_creds', $text('~aws_secret_access_key~i'), false],
+            ['/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php', 'exp_phpunit', function ($r) {
+                return $r['status'] === 200 && strlen(trim($r['body'])) < 200 && !self::looksHtml($r['body']);
+            }, false],
+            ['/adminer.php', 'exp_dbadmin', $any('~adminer\.org|<title>[^<]*Adminer~i'), false],
+            ['/phpmyadmin/', 'exp_dbadmin', $any('~phpMyAdmin|pma_username~'), false],
+            ['/pma/', 'exp_dbadmin', $any('~phpMyAdmin|pma_username~'), false],
+            ['/server-status', 'exp_server_status', $any('~Apache Server Status for|Server uptime:~i'), false],
+            ['/server-info', 'exp_server_status', $any('~Apache Server Information~i'), false],
+            ['/nginx_status', 'exp_server_status', $text('~^Active connections:~'), false],
+            ['/actuator/env', 'exp_actuator', $text('~"(activeProfiles|propertySources)"~'), false],
+            ['/_profiler/', 'exp_profiler', $any('~Symfony Profiler|sf-profiler~i'), false],
+            ['/telescope/requests', 'exp_profiler', $any('~<title>[^<]*Telescope~i'), false],
+            ['/error_log', 'exp_logs', $log, true],
+            ['/php_errors.log', 'exp_logs', $log, true],
+            ['/debug.log', 'exp_logs', $log, true],
+            ['/wp-content/debug.log', 'exp_logs', $log, true],
+            ['/storage/logs/laravel.log', 'exp_logs', $log, true],
+            ['/composer.json', 'exp_manifest', $text('~"require(-dev)?"\s*:~'), false],
+            ['/composer.lock', 'exp_manifest', $text('~"packages"\s*:~'), true],
+            ['/package.json', 'exp_manifest', $text('~"(dependencies|devDependencies|scripts)"\s*:~'), false],
+            ['/docker-compose.yml', 'exp_devfiles', $text('~^\s*(services|version)\s*:~m'), false],
+            ['/Dockerfile', 'exp_devfiles', $text('~^\s*FROM\s+\S+~m'), false],
+            ['/.gitlab-ci.yml', 'exp_devfiles', $text('~^\s*(stages|script|image)\s*:~m'), false],
+            ['/swagger.json', 'api_docs_public', $text('~"(swagger|openapi)"\s*:~'), true],
+            ['/openapi.json', 'api_docs_public', $text('~"(swagger|openapi)"\s*:~'), true],
+            ['/v2/api-docs', 'api_docs_public', $text('~"(swagger|openapi)"\s*:~'), true],
+            ['/swagger-ui/', 'api_docs_public', $any('~swagger-ui~i'), false],
+            ['/api/docs', 'api_docs_public', $any('~swagger-ui|redoc|"openapi"~i'), false],
+            ['/.well-known/security.txt', 'security_txt', $text('~^Contact:~mi'), false],
+        ];
+        foreach (array_unique(['backup', 'site', 'www', $host, $short]) as $n) {
+            foreach (['.zip', '.tar.gz'] as $ext) {
+                $checks[] = ['/' . $n . $ext, 'exp_backup', $archive, true];
+            }
+        }
+        foreach (array_unique(['backup', 'dump', 'db', 'database', $host, $short]) as $n) {
+            $checks[] = ['/' . $n . '.sql', 'exp_sql', $sql, true];
+        }
+        $checks[] = ['/dump.sql.gz', 'exp_sql', $archive, true];
+        $checks[] = ['/backup.sql.gz', 'exp_sql', $archive, true];
+        foreach (['/uploads/', '/upload/', '/files/', '/images/', '/img/', '/assets/', '/backup/', '/backups/', '/storage/', '/tmp/', '/logs/', '/wp-content/uploads/', '/includes/'] as $d) {
+            $checks[] = [$d, 'dir_listing', $listing, false];
+        }
+
+        $reqs = [];
+        foreach ($checks as $i => $c) {
+            $opts = ['timeout' => 5, 'max_body' => $c[3] ? 6000 : 60000];
+            if ($c[3]) {
+                $opts['range'] = '0-5999';
+            }
+            $reqs[$i] = [$t['url'] . $c[0], $opts];
+        }
+        $out = Http::multi($reqs, 8);
+
+        $hits = [];
+        $failed = 0;
+        foreach ($checks as $i => $c) {
+            $r = $out[$i];
+            if ($r['error']) {
+                $failed++;
+                continue;
+            }
+            if (($r['status'] === 200 || $r['status'] === 206) && $r['body'] !== '' || ($c[1] === 'exp_phpunit' && $r['status'] === 200)) {
+                if (call_user_func($c[2], $r)) {
+                    $hits[$c[1]][] = $c[0];
+                }
+            }
+        }
+        if ($failed > count($checks) / 2) {
+            return ['status' => 'skipped', 'note' => \FuryShield\Lang::ui('note_blocked')];
+        }
+
+        $securityTxt = isset($hits['security_txt']);
+        unset($hits['security_txt']);
+        $apiDocs = isset($hits['api_docs_public']) ? $hits['api_docs_public'] : null;
+        unset($hits['api_docs_public']);
+        foreach ($hits as $id => $paths) {
+            $f->add($id, [], implode("\n", $paths));
+        }
+        if ($apiDocs) {
+            $f->add('api_docs_public', [], implode("\n", $apiDocs));
+        }
+        if (!$hits) {
+            $f->add('exposure_clean', ['count' => count($checks)]);
+        }
+        $f->add($securityTxt ? 'security_txt_ok' : 'security_txt_missing');
+
+        return ['status' => 'done'];
+    }
+
+    private static function looksHtml($body)
+    {
+        return (bool) preg_match('~^\s*(<!DOCTYPE|<html|<head|<body|<\?xml)~i', substr($body, 0, 300));
+    }
+}
