@@ -7,7 +7,7 @@ if (!defined('FS_ROOT')) {
     define('FS_ROOT', dirname(__DIR__));
 }
 if (!defined('FS_VERSION')) {
-    define('FS_VERSION', '1.2.0');
+    define('FS_VERSION', '1.2.1');
 }
 
 if (!function_exists('str_contains')) {

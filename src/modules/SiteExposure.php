@@ -72,7 +72,7 @@ class SiteExposure
             ['/.ssh/id_rsa', 'exp_creds', $text('~-----BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----~'), false],
             ['/.aws/credentials', 'exp_creds', $text('~aws_secret_access_key~i'), false],
             ['/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php', 'exp_phpunit', function ($r) {
-                return $r['status'] === 200 && strlen(trim($r['body'])) < 200 && !self::looksHtml($r['body']);
+                return $r['status'] === 200 && trim($r['body']) === '';
             }, false],
             ['/adminer.php', 'exp_dbadmin', $any('~adminer\.org|<title>[^<]*Adminer~i'), false],
             ['/phpmyadmin/', 'exp_dbadmin', $any('~phpMyAdmin|pma_username~'), false],
@@ -98,8 +98,8 @@ class SiteExposure
             ['/.env.prod', 'exp_env', $env, false],
             ['/.env.old', 'exp_env', $env, false],
             ['/.env.save', 'exp_env', $env, false],
-            ['/index.php.bak', 'exp_config_bak', $phpSrc, false],
-            ['/index.php~', 'exp_config_bak', $phpSrc, false],
+            ['/index.php.bak', 'exp_source_bak', $phpSrc, false],
+            ['/index.php~', 'exp_source_bak', $phpSrc, false],
             ['/wp-config.php.save', 'exp_config_bak', $phpSrc, false],
             ['/wp-config.php.orig', 'exp_config_bak', $phpSrc, false],
             ['/settings.php.bak', 'exp_config_bak', $phpSrc, false],
@@ -163,6 +163,144 @@ class SiteExposure
             $checks[] = [$d, 'dir_listing', $listing, false];
         }
 
+        // ── копии файлов (.bak, .old, ~ …): имена берём со страниц сайта и из типовых шаблонов ──
+        $rnd = substr(md5(uniqid('', true)), 0, 10);
+        $pre = Http::multi([
+            'home' => [$t['url'] . $t['path'], ['timeout' => 8, 'max_body' => 400000]],
+            'b1'   => [$t['url'] . '/fs-' . $rnd . '.php.bak', ['timeout' => 5, 'max_body' => 3000]],
+            'b2'   => [$t['url'] . '/fs-' . $rnd . '.bak', ['timeout' => 5, 'max_body' => 3000]],
+            'b3'   => [$t['url'] . '/fs-' . $rnd . '.css.old', ['timeout' => 5, 'max_body' => 3000]],
+        ], 4);
+        // если сайт на несуществующий адрес отвечает «200 OK», копии подтверждаем только по содержимому
+        $soft404 = false;
+        foreach (['b1', 'b2', 'b3'] as $k) {
+            if ($pre[$k]['error'] || in_array($pre[$k]['status'], [200, 206], true)) {
+                $soft404 = true;
+            }
+        }
+        $homeBody = $pre['home']['error'] ? '' : (string) $pre['home']['body'];
+        $srcCopy = $any('~<\?(php|=)\s~i');
+        $plainCopy = function ($r) use ($soft404) {
+            return !$soft404 && !self::looksHtml($r['body']) && strlen($r['body']) > 20;
+        };
+        $htmlCopy = function ($r) use ($soft404, $homeBody) {
+            return !$soft404 && strlen($r['body']) > 200 && self::looksHtml($r['body'])
+                && md5(substr($r['body'], 0, 1500)) !== md5(substr($homeBody, 0, 1500));
+        };
+        $dataCopy = function ($r) use ($archive, $sql, $plainCopy) {
+            return $archive($r) || $sql($r) || $plainCopy($r);
+        };
+
+        $files = [];   // путь => true (со страниц сайта)
+        $dirs = ['/' => true];
+        if ($homeBody !== '' && preg_match_all('~(?:href|src|action)\s*=\s*["\']([^"\'#\s>]+)~i', $homeBody, $lm)) {
+            foreach ($lm[1] as $u) {
+                $abs = Http::absolute($t['url'] . $t['path'], html_entity_decode($u));
+                $pu = $abs ? parse_url($abs) : null;
+                if (!$pu || empty($pu['host']) || empty($pu['path'])) {
+                    continue;
+                }
+                if (preg_replace('/^www\./', '', strtolower($pu['host'])) !== strtolower($host)) {
+                    continue;
+                }
+                $path = $pu['path'];
+                if (strlen($path) > 120 || strpos($path, '..') !== false || !preg_match('~^[\w\-./%@+]+$~', $path)) {
+                    continue;
+                }
+                if (preg_match('~\.(php|phtml|html?|js|css|json|xml|txt|inc)$~i', $path)) {
+                    $files[$path] = true;
+                }
+                $d = substr($path, 0, strrpos($path, '/') + 1);
+                if ($d !== '' && substr_count($d, '/') <= 5) {
+                    $dirs[$d] = true;
+                }
+            }
+        }
+        // сначала PHP и HTML, затем остальное; минифицированные и библиотечные файлы — в конец
+        $rank = function ($p) {
+            $r = preg_match('~\.(php|phtml|inc)$~i', $p) ? 0 : (preg_match('~\.html?$~i', $p) ? 1 : 2);
+            return $r + (preg_match('~\.min\.|/(wp-includes|vendor|node_modules|bitrix/js)/~i', $p) ? 5 : 0);
+        };
+        $fileList = array_keys($files);
+        usort($fileList, function ($x, $y) use ($rank) {
+            return $rank($x) - $rank($y) ?: strlen($x) - strlen($y);
+        });
+        $fileList = array_slice($fileList, 0, 14);
+
+        $copyChecks = [];
+        $addCopy = function ($orig, array $suffixes) use (&$copyChecks, $srcCopy, $plainCopy, $htmlCopy) {
+            $isPhp = (bool) preg_match('~\.(php|phtml|inc)$~i', $orig) || basename($orig) === '.htaccess';
+            $isHtml = (bool) preg_match('~\.html?$~i', $orig);
+            $base = preg_replace('~\.[a-z0-9]+$~i', '', $orig);
+            $ext = substr($orig, strlen($base));
+            foreach ($suffixes as $sx) {
+                if ($sx === '=bak') {
+                    $cand = $base . '.bak';
+                } elseif ($sx === '=_bak') {
+                    $cand = $base . '_bak' . $ext;
+                } elseif ($sx === '=-old') {
+                    $cand = $base . '-old' . $ext;
+                } else {
+                    $cand = $orig . $sx;
+                }
+                // имя_bak.php и имя-old.php сервер выполняет как PHP — исходный код не отдаётся, пропускаем
+                if ($isPhp && ($sx === '=_bak' || $sx === '=-old')) {
+                    continue;
+                }
+                if (basename($orig) === '.htaccess') {
+                    $copyChecks[$cand] = [$cand, 'exp_source_bak', function ($r) {
+                        return !self::looksHtml($r['body']) && preg_match('~Rewrite(Engine|Rule|Cond)|Require |Deny from|Options |AuthType|php_(value|flag)|<IfModule~i', $r['body']);
+                    }, true];
+                } elseif ($isPhp) {
+                    $copyChecks[$cand] = [$cand, 'exp_source_bak', $srcCopy, true];
+                } else {
+                    $copyChecks[$cand] = [$cand, 'exp_file_bak', $isHtml ? $htmlCopy : $plainCopy, true];
+                }
+            }
+        };
+        foreach ($fileList as $p0) {
+            $addCopy($p0, ['.bak', '~', '.old', '.orig', '.save', '=bak', '=_bak', '=-old']);
+        }
+        // типовые имена в корне и в папках, найденных на странице
+        $common = ['index.php', 'config.php', 'db.php', 'database.php', 'settings.php', 'connect.php', 'conn.php', 'config.inc.php',
+            'functions.php', 'common.php', 'init.php', 'admin.php', 'login.php', 'api.php', 'mail.php', 'send.php', 'form.php',
+            'header.php', 'footer.php', 'local.php', '.htaccess', 'index.html'];
+        foreach ($common as $n) {
+            $addCopy('/' . $n, ['.bak', '.old', '~', '=bak']);
+        }
+        if (preg_match('~/wp-content/themes/([\w\-.]+)/~', $homeBody, $tm)) {
+            foreach (['functions.php', 'header.php', 'footer.php', 'style.css'] as $n) {
+                $addCopy('/wp-content/themes/' . $tm[1] . '/' . $n, ['.bak', '.old', '~']);
+            }
+        }
+        $dirList = array_slice(array_diff(array_keys($dirs), ['/']), 0, 6);
+        foreach ($dirList as $d) {
+            foreach (['index.php', 'config.php', 'functions.php'] as $n) {
+                $addCopy($d . $n, ['.bak', '.old']);
+            }
+        }
+        foreach (array_unique(['backup', 'db', 'database', 'dump', 'site', 'www', 'data', $host, $short]) as $n) {
+            $copyChecks['/' . $n . '.bak'] = ['/' . $n . '.bak', 'exp_backup', $dataCopy, true];
+        }
+        foreach (['public_html', 'html', 'archive', 'old', 'backup_old', 'bak', $short . '_backup', $short . '-backup'] as $n) {
+            foreach (['.zip', '.tar.gz'] as $ext) {
+                $copyChecks['/' . $n . $ext] = ['/' . $n . $ext, 'exp_backup', $archive, true];
+            }
+        }
+        foreach (['.rar', '.7z', '.tar', '.tgz'] as $ext) {
+            $copyChecks['/backup' . $ext] = ['/backup' . $ext, 'exp_backup', $archive, true];
+            $copyChecks['/' . $host . $ext] = ['/' . $host . $ext, 'exp_backup', $archive, true];
+        }
+        $have = [];
+        foreach ($checks as $c) {
+            $have[$c[0]] = true;
+        }
+        foreach (array_slice($copyChecks, 0, 260, true) as $cand => $c) {
+            if (!isset($have[$cand])) {
+                $checks[] = $c;
+            }
+        }
+
         $checks[] = ['/robots.txt', 'robots', $text('~^\s*(Disallow|Allow|User-agent)\s*:~mi'), false];
         $reqs = [];
         foreach ($checks as $i => $c) {
@@ -195,6 +333,9 @@ class SiteExposure
             return ['status' => 'skipped', 'note' => \FuryShield\Lang::ui('note_blocked')];
         }
 
+        if ($soft404) {
+            unset($hits['exp_phpunit']);
+        }
         $securityTxt = isset($hits['security_txt']);
         unset($hits['security_txt'], $hits['robots']);
         $sensitive = [];
