@@ -3,6 +3,7 @@ namespace FuryShield\Modules;
 
 use FuryShield\Findings;
 use FuryShield\Http;
+use FuryShield\VulnDb;
 
 /** Заголовки безопасности, cookie, CORS, лишние сведения о сервере. */
 class SiteHeaders
@@ -61,6 +62,20 @@ class SiteHeaders
         $server = Http::header($res, 'server');
         if ($server !== null && preg_match('/\d+\.\d+/', $server)) {
             $f->add('server_version', ['value' => $server], 'Server: ' . $server);
+        }
+        if ($server !== null && ($v = VulnDb::webServer($server))) {
+            $f->add('vuln_webserver', $v + ['date' => VulnDb::date()], 'Server: ' . $server);
+        }
+        $xpb = (string) Http::header($res, 'x-powered-by');
+        if (preg_match('~PHP/(\d+\.\d+)\.(\d+)~i', $xpb, $pm)) {
+            $phpVer = $pm[1] . '.' . $pm[2];
+            $end = LocalPhp::eolTime($pm[1]);
+            if ($end !== null && $end < time()) {
+                $f->add('php_eol_remote', ['version' => $phpVer, 'branch' => $pm[1]], 'X-Powered-By: ' . $xpb);
+            } elseif ($pv = VulnDb::php($phpVer)) {
+                $f->add('vuln_php', ['version' => $phpVer, 'fixed' => $pv['fixed'], 'cve' => $pv['cve'], 'date' => VulnDb::date()],
+                    'X-Powered-By: ' . $xpb, $pv['level'] === 'exploited' ? 'high' : 'medium');
+            }
         }
         $leaks = [];
         foreach (['x-powered-by', 'x-aspnet-version', 'x-aspnetmvc-version', 'x-generator'] as $h) {
@@ -130,6 +145,14 @@ class SiteHeaders
             if ($long) {
                 $f->add('cookie_long_life', [], implode("\n", $long));
             }
+            $hasSession = false;
+            foreach ($cookies as $c) {
+                $hasSession = $hasSession || $c['session'];
+            }
+            $cc = strtolower((string) Http::header($res, 'cache-control'));
+            if ($hasSession && !preg_match('/no-store|private|no-cache/', $cc)) {
+                $f->add('cache_sensitive', [], 'Cache-Control: ' . ($cc !== '' ? $cc : '—'));
+            }
             if (!$noSecure && !$noHttp && !$noSame) {
                 $f->add('cookies_ok', [], implode(', ', array_keys($cookies)));
             }
@@ -137,10 +160,57 @@ class SiteHeaders
 
         // ── CORS ──
         $probe = 'https://furyshield-cors-check.example';
-        $extra = Http::multi([
+        $fakeHost = 'fs-host-check.example';
+        $reqs = [
             'cors'  => [$res['url'], ['max_body' => 500, 'headers' => ['Origin: ' . $probe]]],
+            'null'  => [$res['url'], ['max_body' => 500, 'headers' => ['Origin: null']]],
             'trace' => [$res['url'], ['max_body' => 2000, 'method' => 'TRACE']],
-        ]);
+            'xfh'   => [$res['url'], ['max_body' => 300000, 'headers' => ['X-Forwarded-Host: ' . $fakeHost]]],
+        ];
+        // небольшая серия одновременных запросов: есть ли ограничение частоты
+        for ($i = 0; $i < 12; $i++) {
+            $reqs['burst' . $i] = [$res['url'], ['max_body' => 300, 'timeout' => 8]];
+        }
+        $extra = Http::multi($reqs, 16);
+
+        $nullCors = $extra['null'];
+        if (trim((string) Http::header($extra['cors'], 'access-control-allow-origin')) !== $probe
+            && trim((string) Http::header($nullCors, 'access-control-allow-origin')) === 'null'
+            && strtolower(trim((string) Http::header($nullCors, 'access-control-allow-credentials'))) === 'true') {
+            $f->add('cors_reflect_creds', [], "Access-Control-Allow-Origin: null\nAccess-Control-Allow-Credentials: true");
+        }
+        $xfh = $extra['xfh'];
+        if (!$xfh['error'] && (stripos((string) Http::header($xfh, 'location'), $fakeHost) !== false || stripos($xfh['body'], $fakeHost) !== false)) {
+            $f->add('host_header_injection', [], 'X-Forwarded-Host: ' . $fakeHost);
+        }
+        $okBurst = 0;
+        $limited = false;
+        for ($i = 0; $i < 12; $i++) {
+            $b = $extra['burst' . $i];
+            if (in_array($b['status'], [429, 503], true)) {
+                $limited = true;
+            } elseif (!$b['error'] && $b['status'] === $res['status']) {
+                $okBurst++;
+            }
+        }
+        if (!$limited && $okBurst === 12) {
+            $f->add('no_rate_limit');
+        }
+
+        // ── защита от DDoS / CDN ──
+        $shield = false;
+        foreach (['cf-ray', 'x-sucuri-id', 'x-qrator-ip', 'x-amz-cf-id', 'x-iinfo', 'x-akamai-transformed', 'x-ddos-protection', 'x-cdn', 'x-fastly-request-id', 'x-served-by', 'x-yandex-req-id', 'x-ngenix-id'] as $h) {
+            $shield = $shield || Http::header($res, $h) !== null;
+        }
+        if (!$shield && $server !== null && preg_match('/cloudflare|ddos-guard|qrator|variti|stormwall|akamai|sucuri|imperva|incapsula|fastly|cloudfront|servicepipe|curator|ngenix|g-core|gcore/i', $server)) {
+            $shield = true;
+        }
+        if (!$shield) {
+            $f->add('no_ddos_protection');
+        }
+        if (Http::header($res, 'cross-origin-opener-policy') === null) {
+            $f->add('coop_missing');
+        }
         $cors = $extra['cors'];
         $acao = Http::header($cors, 'access-control-allow-origin');
         if ($acao !== null && trim($acao) === $probe) {

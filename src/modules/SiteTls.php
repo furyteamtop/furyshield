@@ -86,6 +86,9 @@ class SiteTls
         } else {
             $f->add('tls_modern', ['proto' => str_replace('TLSv', 'TLS ', (string) $probe['protocol'])], (string) $probe['cipher']);
         }
+        if ($probe['protocol'] !== '' && $probe['protocol'] !== 'TLSv1.3' && defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT')) {
+            $f->add('tls13_missing');
+        }
 
         // ── устаревшие наборы шифров (CBC) в TLS 1.2 ──
         if (defined('STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT')) {
@@ -125,6 +128,13 @@ class SiteTls
                 if (stripos($hsts, 'includeSubDomains') === false) {
                     $f->add('hsts_no_subdomains', [], $hsts);
                 }
+            }
+        }
+        // HSTS должен быть и на адресе, с которого идёт переадресация (например, без www)
+        if ($t['orig'] !== $host && isset($hsts) && $hsts !== null) {
+            $o = Http::get('https://' . $t['orig'] . '/', ['max_body' => 500, 'timeout' => 7]);
+            if (!$o['error'] && $o['status'] > 0 && Http::header($o, 'strict-transport-security') === null) {
+                $f->add('hsts_not_everywhere', ['host' => $t['orig']]);
             }
         }
         return ['status' => 'done'];

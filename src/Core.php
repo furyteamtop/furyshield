@@ -301,3 +301,113 @@ class RateLimit
         }
     }
 }
+
+/** База известных уязвимых версий (data/vulndb.php). */
+class VulnDb
+{
+    private static $db = null;
+
+    public static function get($key = null)
+    {
+        if (self::$db === null) {
+            self::$db = require FS_ROOT . '/data/vulndb.php';
+        }
+        if ($key === null) {
+            return self::$db;
+        }
+        return isset(self::$db[$key]) ? self::$db[$key] : null;
+    }
+
+    public static function date()
+    {
+        return date('d.m.Y', strtotime(self::get('updated')));
+    }
+
+    /** PHP: null — в порядке или неизвестно; иначе ['level' => 'exploited'|'latest', 'fixed' => версия, 'cve' => ...]. */
+    public static function php($version)
+    {
+        if (!preg_match('/^(\d+\.\d+)\.\d+/', $version, $m)) {
+            return null;
+        }
+        $db = self::get('php');
+        if (!isset($db['fixed'][$m[1]])) {
+            return null;
+        }
+        $clean = preg_replace('/^(\d+\.\d+\.\d+).*$/', '$1', $version);
+        list($latest, $october) = $db['fixed'][$m[1]];
+        if (version_compare($clean, $october, '<')) {
+            return ['level' => 'exploited', 'fixed' => $latest, 'cve' => $db['cve_exploited'] . ', ' . $db['cve_latest']];
+        }
+        if (version_compare($clean, $latest, '<')) {
+            return ['level' => 'latest', 'fixed' => $latest, 'cve' => $db['cve_latest']];
+        }
+        return null;
+    }
+
+    /** nginx/Apache по строке заголовка Server. Возвращает ['product','version','fixed','cve'] или null. */
+    public static function webServer($header)
+    {
+        if (preg_match('~nginx/(\d+\.\d+\.\d+)~i', $header, $m)) {
+            $db = self::get('nginx');
+            $minor = (int) explode('.', $m[1])[1];
+            $fixed = $minor % 2 ? $db['mainline'] : $db['stable'];
+            if (version_compare($m[1], $fixed, '<')) {
+                return ['product' => 'nginx', 'version' => $m[1], 'fixed' => $db['stable'] . ' / ' . $db['mainline'], 'cve' => $db['cve']];
+            }
+        }
+        if (preg_match('~Apache/(\d+\.\d+\.\d+)~i', $header, $m)) {
+            $db = self::get('apache');
+            if (version_compare($m[1], $db['from'], '>=') && version_compare($m[1], $db['fixed'], '<')) {
+                return ['product' => 'Apache', 'version' => $m[1], 'fixed' => $db['fixed'], 'cve' => $db['cve']];
+            }
+        }
+        return null;
+    }
+
+    public static function wordpress($version)
+    {
+        $db = self::get('wordpress');
+        foreach ($db['ranges'] as $r) {
+            if (version_compare($version, $r[0], '>=') && version_compare($version, $r[1], '<=')) {
+                return ['fixed' => $r[2], 'cve' => $db['cve']];
+            }
+        }
+        return null;
+    }
+
+    public static function joomla($version)
+    {
+        $db = self::get('joomla');
+        $major = explode('.', $version)[0];
+        if (isset($db['fixed'][$major])) {
+            return version_compare($version, $db['fixed'][$major], '<') ? ['fixed' => $db['fixed'][$major], 'cve' => $db['cve'], 'eol' => false] : null;
+        }
+        return (int) $major < 5 ? ['fixed' => implode(' / ', $db['fixed']), 'cve' => $db['cve'], 'eol' => true] : null;
+    }
+
+    public static function drupal($version)
+    {
+        $db = self::get('drupal');
+        if (!preg_match('/^(\d+)\.(\d+)/', $version, $m)) {
+            return null;
+        }
+        $branch = $m[1] . '.' . $m[2];
+        if (isset($db['fixed'][$branch])) {
+            return version_compare($version, $db['fixed'][$branch], '<') ? ['fixed' => $db['fixed'][$branch], 'cve' => $db['cve'], 'eol' => false] : null;
+        }
+        if (version_compare($branch, '11.4', '>')) {
+            return null;
+        }
+        return ['fixed' => implode(' / ', $db['fixed']), 'cve' => $db['cve'], 'eol' => true];
+    }
+
+    /** Плагин WordPress: ['name','fixed','cve','exploited'] если версия уязвима. */
+    public static function wpPlugin($slug, $version)
+    {
+        $db = self::get('wp_plugins');
+        if (isset($db[$slug]) && version_compare($version, $db[$slug][1], '<')) {
+            return ['name' => $db[$slug][0], 'fixed' => $db[$slug][1], 'cve' => $db[$slug][2], 'exploited' => $db[$slug][3]];
+        }
+        return null;
+    }
+}

@@ -94,6 +94,51 @@ class SiteExposure
             ['/docker-compose.yml', 'exp_devfiles', $text('~^\s*(services|version)\s*:~m'), false],
             ['/Dockerfile', 'exp_devfiles', $text('~^\s*FROM\s+\S+~m'), false],
             ['/.gitlab-ci.yml', 'exp_devfiles', $text('~^\s*(stages|script|image)\s*:~m'), false],
+            ['/.env.dev', 'exp_env', $env, false],
+            ['/.env.prod', 'exp_env', $env, false],
+            ['/.env.old', 'exp_env', $env, false],
+            ['/.env.save', 'exp_env', $env, false],
+            ['/index.php.bak', 'exp_config_bak', $phpSrc, false],
+            ['/index.php~', 'exp_config_bak', $phpSrc, false],
+            ['/wp-config.php.save', 'exp_config_bak', $phpSrc, false],
+            ['/wp-config.php.orig', 'exp_config_bak', $phpSrc, false],
+            ['/settings.php.bak', 'exp_config_bak', $phpSrc, false],
+            ['/bitrix/php_interface/dbconn.php.bak', 'exp_config_bak', $phpSrc, false],
+            ['/.git-credentials', 'exp_creds', $text('~https?://[^:\s/]+:[^@\s]+@~'), false],
+            ['/.npmrc', 'exp_creds', $text('~_authToken\s*=|_password\s*=~'), false],
+            ['/.netrc', 'exp_creds', $text('~machine\s+\S+\s+login\s+\S+~'), false],
+            ['/.pgpass', 'exp_creds', $text('~^[^:\s]+:\d+:[^:]+:[^:]+:.+~m'), false],
+            ['/.my.cnf', 'exp_creds', $text('~^\s*password\s*=~mi'), false],
+            ['/appsettings.json', 'exp_creds', $text('~"ConnectionStrings"\s*:~'), false],
+            ['/config/database.yml', 'exp_creds', $text('~^\s*password\s*:~mi'), false],
+            ['/database.yml', 'exp_creds', $text('~^\s*password\s*:~mi'), false],
+            ['/config.json', 'exp_creds', $text('~"(password|secret|api_?key|token)"\s*:\s*"[^"]{4,}"~i'), false],
+            ['/config.yml', 'exp_creds', $text('~^\s*(password|secret|api_?key|token)\s*:\s*\S{4,}~mi'), false],
+            ['/.bash_history', 'exp_history', $text('~^(cd|ls|sudo|mysql|ssh|vim?|nano|cat|git|apt|php|scp|wget|curl)\b~m'), false],
+            ['/.mysql_history', 'exp_history', $text('~(select|insert|update|show|use|grant)\s~i'), false],
+            ['/.idea/workspace.xml', 'exp_ide', $any('~<project version=~'), false],
+            ['/.vscode/settings.json', 'exp_ide', $text('~^\s*\{~'), false],
+            ['/nbproject/project.xml', 'exp_ide', $any('~netbeans~i'), false],
+            ['/phpunit.xml', 'exp_devfiles', $any('~<phpunit~'), false],
+            ['/web.config', 'exp_devfiles', $any('~<configuration~'), false],
+            ['/WEB-INF/web.xml', 'exp_devfiles', $any('~<web-app~'), false],
+            ['/vendor/composer/installed.json', 'exp_manifest', $text('~"(packages|name)"\s*:~'), true],
+            ['/install.php', 'exp_installer', $any('~<form.{0,4000}(password|database|db_|базы)~is'), false],
+            ['/install/', 'exp_installer', $any('~<form.{0,4000}(password|database|db_|базы)~is'), false],
+            ['/setup.php', 'exp_installer', $any('~<form.{0,4000}(password|database|db_|базы)~is'), false],
+            ['/installation/', 'exp_installer', $any('~<form.{0,4000}(password|database|db_|базы)~is'), false],
+            ['/wp-admin/install.php', 'exp_installer', $any('~id="setup"|name="weblog_title"~'), false],
+            ['/cgi-bin/printenv', 'exp_cgi', $any('~SERVER_SOFTWARE|DOCUMENT_ROOT~'), false],
+            ['/cgi-bin/test-cgi', 'exp_cgi', $any('~SERVER_SOFTWARE|DOCUMENT_ROOT~'), false],
+            ['/elmah.axd', 'exp_profiler', $any('~Error Log for~i'), false],
+            ['/trace.axd', 'exp_profiler', $any('~Application Trace~i'), false],
+            ['/debug/default/view', 'exp_profiler', $any('~Yii Debugger~i'), false],
+            ['/_debugbar/open', 'exp_profiler', $text('~^\s*\[\s*\{.*"(utime|datetime|uri)"~s'), false],
+            ['/actuator', 'exp_actuator', $text('~"_links"\s*:~'), false],
+            ['/metrics', 'exp_metrics', $text('~^# (HELP|TYPE) \S+~m'), true],
+            ['/status', 'exp_server_status', $text('~^pool:\s+\S+.{0,200}process manager:~s'), false],
+            ['/fpm-status', 'exp_server_status', $text('~^pool:\s+\S+.{0,200}process manager:~s'), false],
+            ['/crossdomain.xml', 'crossdomain_open', $any('~allow-access-from\s+domain\s*=\s*["\']\*["\']~i'), false],
             ['/swagger.json', 'api_docs_public', $text('~"(swagger|openapi)"\s*:~'), true],
             ['/openapi.json', 'api_docs_public', $text('~"(swagger|openapi)"\s*:~'), true],
             ['/v2/api-docs', 'api_docs_public', $text('~"(swagger|openapi)"\s*:~'), true],
@@ -111,10 +156,14 @@ class SiteExposure
         }
         $checks[] = ['/dump.sql.gz', 'exp_sql', $archive, true];
         $checks[] = ['/backup.sql.gz', 'exp_sql', $archive, true];
-        foreach (['/uploads/', '/upload/', '/files/', '/images/', '/img/', '/assets/', '/backup/', '/backups/', '/storage/', '/tmp/', '/logs/', '/wp-content/uploads/', '/includes/'] as $d) {
+        foreach (['latest', 'site', 'mysql', 'data'] as $n) {
+            $checks[] = ['/' . $n . '.sql', 'exp_sql', $sql, true];
+        }
+        foreach (['/uploads/', '/upload/', '/files/', '/images/', '/img/', '/assets/', '/backup/', '/backups/', '/storage/', '/tmp/', '/logs/', '/log/', '/wp-content/uploads/', '/wp-content/plugins/', '/includes/', '/core/', '/modules/', '/app/', '/src/', '/config/', '/vendor/', '/bitrix/backup/', '/old/', '/test/', '/dev/'] as $d) {
             $checks[] = [$d, 'dir_listing', $listing, false];
         }
 
+        $checks[] = ['/robots.txt', 'robots', $text('~^\s*(Disallow|Allow|User-agent)\s*:~mi'), false];
         $reqs = [];
         foreach ($checks as $i => $c) {
             $opts = ['timeout' => 5, 'max_body' => $c[3] ? 6000 : 60000];
@@ -136,6 +185,9 @@ class SiteExposure
             if (($r['status'] === 200 || $r['status'] === 206) && $r['body'] !== '' || ($c[1] === 'exp_phpunit' && $r['status'] === 200)) {
                 if (call_user_func($c[2], $r)) {
                     $hits[$c[1]][] = $c[0];
+                    if ($c[1] === 'robots') {
+                        $robots = $r['body'];
+                    }
                 }
             }
         }
@@ -144,7 +196,11 @@ class SiteExposure
         }
 
         $securityTxt = isset($hits['security_txt']);
-        unset($hits['security_txt']);
+        unset($hits['security_txt'], $hits['robots']);
+        $sensitive = [];
+        if (isset($robots) && preg_match_all('~^\s*Disallow\s*:\s*(\S*(?:admin|backup|bak|private|secret|config|dump|\.sql|old|test|dev|staging|internal|panel|manage|cgi-bin|phpmyadmin|logs?)\S*)~mi', $robots, $rm)) {
+            $sensitive = array_slice(array_unique($rm[1]), 0, 12);
+        }
         $apiDocs = isset($hits['api_docs_public']) ? $hits['api_docs_public'] : null;
         unset($hits['api_docs_public']);
         foreach ($hits as $id => $paths) {
@@ -155,6 +211,9 @@ class SiteExposure
         }
         if (!$hits) {
             $f->add('exposure_clean', ['count' => count($checks)]);
+        }
+        if ($sensitive) {
+            $f->add('robots_sensitive', [], implode("\n", $sensitive));
         }
         $f->add($securityTxt ? 'security_txt_ok' : 'security_txt_missing');
 

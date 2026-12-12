@@ -224,6 +224,9 @@ class Http
         if (!empty($opts['method']) && $opts['method'] !== 'GET') {
             curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $opts['method']);
         }
+        if (isset($opts['body'])) {
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $opts['body']);
+        }
         if (!empty($opts['range'])) {
             curl_setopt($ch, CURLOPT_RANGE, $opts['range']);
         }

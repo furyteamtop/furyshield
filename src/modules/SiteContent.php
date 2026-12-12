@@ -3,6 +3,7 @@ namespace FuryShield\Modules;
 
 use FuryShield\Findings;
 use FuryShield\Http;
+use FuryShield\VulnDb;
 
 /** Содержимое страницы: смешанный контент, формы, библиотеки, режим отладки, CMS. */
 class SiteContent
@@ -44,6 +45,48 @@ class SiteContent
             }
         } elseif (preg_match('~<input\b[^>]*\btype\s*=\s*["\']?password~i', $html)) {
             $f->add('password_over_http');
+        }
+
+        // ── ключи и токены прямо в коде страницы ──
+        $secretPatterns = [
+            'AWS access key'        => '~\b(AKIA|ASIA)[0-9A-Z]{16}\b~',
+            'Google API key'        => '~\bAIza[0-9A-Za-z_\-]{35}\b~',
+            'Stripe secret key'     => '~\b[sr]k_live_[0-9a-zA-Z]{20,}~',
+            'GitHub token'          => '~\b(ghp|gho|ghs|ghu|github_pat)_[0-9A-Za-z_]{30,}~',
+            'Slack token'           => '~\bxox[baprs]-[0-9A-Za-z\-]{20,}~',
+            'Telegram bot token'    => '~\b\d{8,10}:AA[0-9A-Za-z_\-]{33}\b~',
+            'OpenAI / Anthropic key' => '~\bsk-(?:proj-|ant-)?[0-9A-Za-z_\-]{40,}~',
+            'SendGrid key'          => '~\bSG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}\b~',
+            'Private key'           => '~-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----~',
+            'JWT / service token in script' => '~(?:secret|private)[_-]?key["\']?\s*[:=]\s*["\'][0-9A-Za-z_\-/+=]{24,}["\']~i',
+            'Database password in script'   => '~(?:db|database|mysql)[_-]?pass(?:word)?["\']?\s*[:=]\s*["\'][^"\'\s]{4,}["\']~i',
+        ];
+        $found = [];
+        foreach ($secretPatterns as $label => $re) {
+            if (preg_match($re, $html, $sm)) {
+                $found[] = $label . ': ' . substr($sm[0], 0, 8) . '…';
+            }
+        }
+        if ($found) {
+            $f->add('secret_in_html', [], implode("\n", $found));
+        }
+
+        // ── токены и идентификаторы сессии в адресах ссылок ──
+        if (preg_match_all('~(?:href|src|action)\s*=\s*["\'][^"\']*[?&](csrf[_-]?token|_token|access_token|auth_token|api_?key|token|secret|passw(?:or)?d|session_?id|sessid|PHPSESSID|jsessionid)=[^&"\'\s]{6,}~i', $html, $tm)) {
+            $f->add('token_in_url', [], implode(', ', array_slice(array_unique(array_map('strtolower', $tm[1])), 0, 8)));
+        }
+
+        // ── формы без защиты от подделки запроса (CSRF) ──
+        if (preg_match_all('~<form\b[^>]*\bmethod\s*=\s*["\']?post[^>]*>(.*?)</form>~is', $html, $fm)) {
+            $unprotected = 0;
+            foreach ($fm[1] as $inner) {
+                if (!preg_match('~name\s*=\s*["\']?[^"\'>\s]*(csrf|token|nonce|authenticity|sessid|RequestVerification|form_build_id|form_key|_wpnonce|captcha)~i', $inner)) {
+                    $unprotected++;
+                }
+            }
+            if ($unprotected) {
+                $f->add('form_no_csrf', ['count' => $unprotected]);
+            }
         }
 
         // ── внешние скрипты без контроля целостности ──
@@ -123,6 +166,27 @@ class SiteContent
             }
         }
 
+        // ── открытая переадресация ──
+        $evil = 'https://fs-redirect-check.example/';
+        $rq = [];
+        foreach (['next', 'url', 'redirect', 'redirect_to', 'redirect_uri', 'return', 'returnUrl', 'return_to', 'goto', 'continue', 'dest', 'destination', 'back', 'backurl', 'r', 'u', 'to'] as $n) {
+            $rq[] = $n . '=' . rawurlencode($evil);
+        }
+        $redir = Http::get($base . '?' . implode('&', $rq), ['max_body' => 3000]);
+        if (!$redir['error'] && stripos((string) Http::header($redir, 'location'), 'fs-redirect-check.example') !== false) {
+            $f->add('open_redirect', [], 'Location: ' . Http::header($redir, 'location'));
+        }
+
+        // ── GraphQL: открытая схема API ──
+        $gq = ['max_body' => 3000, 'timeout' => 7, 'method' => 'POST', 'headers' => ['Content-Type: application/json'], 'body' => '{"query":"{__schema{queryType{name}}}"}'];
+        $gql = Http::multi(['/graphql' => [$t['url'] . '/graphql', $gq], '/api/graphql' => [$t['url'] . '/api/graphql', $gq]], 2);
+        foreach ($gql as $gpath => $gr) {
+            if (!$gr['error'] && $gr['status'] === 200 && strpos($gr['body'], '"__schema"') !== false) {
+                $f->add('graphql_introspection', [], $gpath);
+                break;
+            }
+        }
+
         // ── CMS ──
         $cms = null;
         $generator = null;
@@ -150,8 +214,28 @@ class SiteContent
             $f->add('generator_version', ['value' => $generator], '<meta name="generator" content="' . $generator . '">');
         }
 
+        if ($cms === 'WordPress' && $generator && preg_match('/WordPress (\d+\.\d+(?:\.\d+)?)/i', $generator, $wv)) {
+            $wpVersion = $wv[1];
+        }
+        if ($cms === '1C-Bitrix') {
+            $f->add('advisory_bitrix', ['date' => VulnDb::date()]);
+        }
+
         // ── публичные страницы входа и особенности WordPress ──
         $reqs = [];
+        if ($cms === 'Joomla') {
+            $reqs['joomla:xml'] = [$t['url'] . '/administrator/manifests/files/joomla.xml', ['max_body' => 8000, 'timeout' => 7]];
+        }
+        if ($cms === 'Drupal') {
+            $reqs['drupal:install'] = [$t['url'] . '/core/install.php', ['max_body' => 60000, 'timeout' => 7]];
+        }
+        if ($cms === 'WordPress') {
+            $reqs['wp:feed'] = [$t['url'] . '/feed/', ['max_body' => 6000, 'timeout' => 7]];
+            $reqs['wp:author'] = [$t['url'] . '/?author=1', ['max_body' => 500, 'timeout' => 7]];
+            foreach (array_merge(array_keys(VulnDb::get('wp_plugins')), array_keys(VulnDb::get('wp_malicious'))) as $slug) {
+                $reqs['wpp:' . $slug] = [$t['url'] . '/wp-content/plugins/' . $slug . '/readme.txt', ['max_body' => 6000, 'timeout' => 7, 'range' => '0-5999']];
+            }
+        }
         foreach (['/wp-login.php', '/administrator/', '/bitrix/admin/', '/admin/', '/user/login', '/admin/login'] as $p) {
             $reqs['login:' . $p] = [$t['url'] . $p, ['max_body' => 60000, 'timeout' => 7]];
         }
@@ -171,7 +255,56 @@ class SiteContent
         if ($logins) {
             $f->add('admin_public', [], implode("\n", $logins));
         }
+        if ($cms === 'Joomla') {
+            $jx = $out['joomla:xml'];
+            if (!$jx['error'] && $jx['status'] === 200 && preg_match('~<version>(\d+\.\d+\.\d+)~', $jx['body'], $jm)) {
+                $jv = VulnDb::joomla($jm[1]);
+                if ($jv) {
+                    $f->add('vuln_cms', ['name' => 'Joomla', 'version' => $jm[1], 'fixed' => $jv['fixed'], 'cve' => $jv['cve'], 'date' => VulnDb::date()], '/administrator/manifests/files/joomla.xml');
+                } else {
+                    $f->add('cms_version_public', ['name' => 'Joomla', 'version' => $jm[1]], '/administrator/manifests/files/joomla.xml');
+                }
+            }
+        }
+        if ($cms === 'Drupal') {
+            $di = $out['drupal:install'];
+            if (!$di['error'] && $di['status'] === 200 && stripos($di['body'], 'install') !== false && stripos($di['body'], 'drupal') !== false) {
+                $f->add('drupal_installer', ['date' => VulnDb::date()], '/core/install.php');
+            }
+            $dd = VulnDb::get('drupal');
+            $f->add('advisory_drupal', ['fixed' => implode(' / ', $dd['fixed']), 'cve' => $dd['cve'], 'date' => VulnDb::date()]);
+        }
         if ($cms === 'WordPress') {
+            $feed = $out['wp:feed'];
+            if (empty($wpVersion) && !$feed['error'] && preg_match('~wordpress\.org/\?v=(\d+\.\d+(?:\.\d+)?)~i', $feed['body'], $wv)) {
+                $wpVersion = $wv[1];
+            }
+            if (!empty($wpVersion)) {
+                $full = substr_count($wpVersion, '.') === 1 ? $wpVersion . '.0' : $wpVersion;
+                if ($wpv = VulnDb::wordpress($full)) {
+                    $f->add('vuln_cms', ['name' => 'WordPress', 'version' => $wpVersion, 'fixed' => $wpv['fixed'], 'cve' => $wpv['cve'], 'date' => VulnDb::date()], '', 'critical');
+                }
+            }
+            foreach ($out as $key => $pr) {
+                if (strncmp($key, 'wpp:', 4) !== 0 || $pr['error'] || !in_array($pr['status'], [200, 206], true)) {
+                    continue;
+                }
+                if (!preg_match('~^\s*Stable tag:\s*([0-9][0-9.]*)~mi', $pr['body'], $st)) {
+                    continue;
+                }
+                $slug = substr($key, 4);
+                $mal = VulnDb::get('wp_malicious');
+                if (isset($mal[$slug]) && $mal[$slug][1] === $st[1]) {
+                    $f->add('wp_plugin_malicious', ['name' => $mal[$slug][0], 'version' => $st[1]], '/wp-content/plugins/' . $slug . '/');
+                } elseif ($pv = VulnDb::wpPlugin($slug, $st[1])) {
+                    $f->add('vuln_wp_plugin', ['name' => $pv['name'], 'version' => $st[1], 'fixed' => $pv['fixed'], 'cve' => $pv['cve'], 'date' => VulnDb::date()],
+                        '/wp-content/plugins/' . $slug . '/readme.txt', $pv['exploited'] ? 'critical' : 'high');
+                }
+            }
+            $au = $out['wp:author'];
+            if (!$au['error'] && preg_match('~/author/([^/?#]+)~', (string) Http::header($au, 'location'), $am)) {
+                $authorSlug = $am[1];
+            }
             $x = $out['wp:xmlrpc'];
             if (!$x['error'] && ($x['status'] === 405 || stripos($x['body'], 'XML-RPC server accepts POST requests only') !== false)) {
                 $f->add('wp_xmlrpc');
@@ -185,7 +318,11 @@ class SiteContent
                         $slugs[] = (string) $user['slug'];
                     }
                     $f->add('wp_user_enum', [], implode(', ', $slugs));
+                    $authorSlug = null;
                 }
+            }
+            if (!empty($authorSlug)) {
+                $f->add('wp_user_enum', [], '/?author=1 → ' . $authorSlug);
             }
             $rd = $out['wp:readme'];
             if (!$rd['error'] && $rd['status'] === 200 && stripos($rd['body'], 'WordPress') !== false && stripos($rd['body'], '<h1') !== false) {

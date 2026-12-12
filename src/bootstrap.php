@@ -7,7 +7,7 @@ if (!defined('FS_ROOT')) {
     define('FS_ROOT', dirname(__DIR__));
 }
 if (!defined('FS_VERSION')) {
-    define('FS_VERSION', '1.1.0');
+    define('FS_VERSION', '1.2.0');
 }
 
 if (!function_exists('str_contains')) {
@@ -32,7 +32,7 @@ if (!function_exists('str_ends_with')) {
 require_once __DIR__ . '/Core.php';
 require_once __DIR__ . '/Net.php';
 require_once __DIR__ . '/Scanner.php';
-foreach (['SiteTls', 'SiteHeaders', 'SiteContent', 'SiteExposure', 'SiteDns', 'SitePorts', 'LocalPhp', 'LocalFiles', 'LocalSystem'] as $fsModule) {
+foreach (['SiteTls', 'SiteHeaders', 'SiteContent', 'SiteExposure', 'SiteDns', 'SitePorts', 'LocalPhp', 'LocalFiles', 'LocalApps', 'LocalSystem', 'LocalNetwork'] as $fsModule) {
     require_once __DIR__ . '/modules/' . $fsModule . '.php';
 }
 unset($fsModule);

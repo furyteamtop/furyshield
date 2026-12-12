@@ -60,6 +60,22 @@ class SiteDns
             $f->add('dmarc_ok', $p, $dmarc[0]);
         }
 
+        if ($mx) {
+            $dkim = null;
+            foreach (['default', 'google', 'selector1', 'selector2', 'mail', 'dkim', 'k1', 's1', 's2', 'mx', 'key1', 'smtp', 'mailru', 'mandrill', 'sig1'] as $sel) {
+                $rec = self::txt($sel . '._domainkey.' . $mailDomain);
+                if ($rec && self::pick($rec, '/v=DKIM1|k=rsa|p=[A-Za-z0-9+\/]{20}/i')) {
+                    $dkim = $sel;
+                    break;
+                }
+            }
+            if ($dkim !== null) {
+                $f->add('dkim_ok', $p, $dkim . '._domainkey.' . $mailDomain);
+            } else {
+                $f->add('dkim_not_found', $p);
+            }
+        }
+
         if (defined('DNS_CAA')) {
             $caa = @dns_get_record($domain, DNS_CAA);
             if ($caa === [] && $mailDomain !== $domain) {

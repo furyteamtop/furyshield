@@ -3,6 +3,7 @@ namespace FuryShield\Modules;
 
 use FuryShield\Findings;
 use FuryShield\Lang;
+use FuryShield\VulnDb;
 
 /** Локальный аудит: версия и настройки PHP. */
 class LocalPhp
@@ -13,6 +14,15 @@ class LocalPhp
         '7.3' => '2021-12-06', '7.4' => '2022-11-28', '8.0' => '2023-11-26', '8.1' => '2025-12-31',
         '8.2' => '2026-12-31', '8.3' => '2027-12-31', '8.4' => '2028-12-31', '8.5' => '2029-12-31',
     ];
+
+    /** Дата окончания поддержки ветки (timestamp) или null, если ветка неизвестна. */
+    public static function eolTime($branch)
+    {
+        if (isset(self::$eol[$branch])) {
+            return strtotime(self::$eol[$branch]);
+        }
+        return version_compare($branch, '5.6', '<') ? 0 : null;
+    }
 
     public static function run(array $t, Findings $f)
     {
@@ -34,6 +44,23 @@ class LocalPhp
         } else {
             $p['date'] = '—';
             $f->add('php_supported', $p);
+        }
+
+        // известные уязвимости в этой сборке PHP
+        if ($pv = VulnDb::php(PHP_VERSION)) {
+            // пакеты дистрибутивов получают исправления без смены номера версии
+            $distro = (bool) preg_match('/ubuntu|deb|\.el\d|alpine/i', PHP_VERSION . (defined('PHP_EXTRA_VERSION') ? PHP_EXTRA_VERSION : ''));
+            $ini = (string) php_ini_loaded_file();
+            if (!$distro && (strpos($ini, '/etc/php/') === 0 || strpos($ini, '/etc/php.d') === 0 || strpos($ini, '/etc/php.ini') === 0
+                || strpos((string) PHP_BINARY, '/usr/bin/') === 0 || strpos((string) PHP_BINARY, '/usr/sbin/') === 0)) {
+                $distro = true;
+            }
+            $vp = ['version' => PHP_VERSION, 'fixed' => $pv['fixed'], 'cve' => $pv['cve'], 'date' => VulnDb::date()];
+            if ($distro) {
+                $f->add('vuln_php_distro', $vp);
+            } else {
+                $f->add('vuln_php', $vp, '', $pv['level'] === 'exploited' ? 'high' : 'medium');
+            }
         }
 
         $on = function ($name) {
@@ -65,6 +92,48 @@ class LocalPhp
         }
         if (!$on('session.cookie_secure') && \FuryShield\Util::isHttps()) {
             $f->add('php_sess_secure');
+        }
+
+        if (!$on('session.use_only_cookies') || $on('session.use_trans_sid')) {
+            $f->add('php_sess_url');
+        }
+        $sp = trim((string) ini_get('session.save_path'));
+        $spDir = $sp === '' ? sys_get_temp_dir() : preg_replace('/^.*;/', '', $sp);
+        if (ini_get('session.save_handler') === 'files' && in_array(rtrim($spDir, '/'), ['/tmp', '/var/tmp'], true)) {
+            $f->add('php_sess_path', [], $spDir);
+        }
+        if ($on('allow_url_fopen')) {
+            $f->add('php_url_fopen');
+        }
+        if ($on('enable_dl')) {
+            $f->add('php_enable_dl');
+        }
+        if ($on('display_startup_errors') && !$on('display_errors')) {
+            $f->add('php_display_errors');
+        }
+        if (extension_loaded('xdebug')) {
+            $f->add('php_xdebug');
+        }
+        if (trim((string) ini_get('memory_limit')) === '-1' && PHP_SAPI !== 'cli') {
+            $f->add('php_memory_unlimited');
+        }
+        $bytes = function ($v) {
+            $v = trim((string) $v);
+            $n = (float) $v;
+            $u = strtolower(substr($v, -1));
+            return $n * ($u === 'g' ? 1073741824 : ($u === 'm' ? 1048576 : ($u === 'k' ? 1024 : 1)));
+        };
+        if ($bytes(ini_get('post_max_size')) > 100 * 1048576 || trim((string) ini_get('post_max_size')) === '0') {
+            $f->add('php_post_large', ['value' => ini_get('post_max_size')]);
+        }
+        if ($on('mysqli.allow_local_infile')) {
+            $f->add('php_local_infile');
+        }
+        if ($on('session.upload_progress.enabled') && VulnDb::php(PHP_VERSION)) {
+            $f->add('php_upload_progress', ['date' => VulnDb::date()]);
+        }
+        if (PHP_SAPI !== 'cli' && ini_get('cgi.fix_pathinfo') === '1' && !empty($_SERVER['SERVER_SOFTWARE']) && stripos($_SERVER['SERVER_SOFTWARE'], 'nginx') !== false) {
+            $f->add('php_fix_pathinfo');
         }
 
         $gc = (int) ini_get('session.gc_maxlifetime');

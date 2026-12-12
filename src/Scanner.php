@@ -15,8 +15,10 @@ class Scanner
         ],
         'server' => [
             'php'    => 'LocalPhp',
-            'files'  => 'LocalFiles',
-            'system' => 'LocalSystem',
+            'files'   => 'LocalFiles',
+            'apps'    => 'LocalApps',
+            'system'  => 'LocalSystem',
+            'network' => 'LocalNetwork',
         ],
     ];
 
