@@ -197,13 +197,70 @@ class Util
             @chmod($file, 0600);
             return $secret = $val;
         }
-        // хранилище недоступно для записи: запасной вариант, привязанный к установке
-        return $secret = hash('sha256', FS_ROOT . '|' . @filemtime(FS_ROOT . '/config.php') . '|' . php_uname('n') . '|' . @fileinode(FS_ROOT . '/config.php'));
+        // Хранилище недоступно для записи. Предсказуемый секрет позволил бы подделать токен,
+        // поэтому используем случайный на один запрос: веб-режим при этом отключается (см. secretPersistent).
+        self::$volatile = true;
+        return $secret = $val;
     }
 
+    private static $volatile = false;
+
+    /** true, если секрет сохранён между запросами (иначе подписанные токены работать не могут). */
+    public static function secretPersistent()
+    {
+        self::secret();
+        return !self::$volatile;
+    }
+
+    /**
+     * Адрес посетителя. Заголовкам прокси верим, только если запрос пришёл с адреса
+     * из списка trusted_proxies (или из сети Cloudflare при trust_cloudflare).
+     */
     public static function clientIp()
     {
-        return isset($_SERVER['REMOTE_ADDR']) ? (string) $_SERVER['REMOTE_ADDR'] : 'cli';
+        $remote = isset($_SERVER['REMOTE_ADDR']) ? (string) $_SERVER['REMOTE_ADDR'] : 'cli';
+        if ($remote === 'cli') {
+            return $remote;
+        }
+        $proxies = (array) Config::get('trusted_proxies', []);
+        $cf = Config::get('trust_cloudflare', false) && \FuryShield\Net::isCloudflare($remote);
+        if ($cf && !empty($_SERVER['HTTP_CF_CONNECTING_IP']) && filter_var($_SERVER['HTTP_CF_CONNECTING_IP'], FILTER_VALIDATE_IP)) {
+            return (string) $_SERVER['HTTP_CF_CONNECTING_IP'];
+        }
+        if (!$cf && !\FuryShield\Net::ipInList($remote, $proxies)) {
+            return $remote;
+        }
+        // идём по X-Forwarded-For справа налево и берём первый адрес, который не является нашим прокси
+        $xff = isset($_SERVER['HTTP_X_FORWARDED_FOR']) ? explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR']) : [];
+        for ($i = count($xff) - 1; $i >= 0; $i--) {
+            $ip = trim($xff[$i]);
+            if (!filter_var($ip, FILTER_VALIDATE_IP)) {
+                break;
+            }
+            if (!\FuryShield\Net::ipInList($ip, $proxies) && !(Config::get('trust_cloudflare', false) && \FuryShield\Net::isCloudflare($ip))) {
+                return $ip;
+            }
+        }
+        return $remote;
+    }
+
+    /** true, если запрос пришёл через прокси, которому FuryShield не доверяет (общий лимит на всех посетителей). */
+    public static function behindUntrustedProxy()
+    {
+        $remote = isset($_SERVER['REMOTE_ADDR']) ? (string) $_SERVER['REMOTE_ADDR'] : '';
+        if ($remote === '' || self::clientIp() !== $remote) {
+            return false;
+        }
+        return !empty($_SERVER['HTTP_X_FORWARDED_FOR']) || !empty($_SERVER['HTTP_CF_CONNECTING_IP']) || !empty($_SERVER['HTTP_X_REAL_IP']);
+    }
+
+    /** Ключ для ограничения частоты: IPv4 целиком, IPv6 — по сети /64 (один абонент владеет всей /64). */
+    public static function rateKey($ip)
+    {
+        if (strpos($ip, ':') !== false && ($bin = @inet_pton($ip)) !== false && strlen($bin) === 16) {
+            return bin2hex(substr($bin, 0, 8)) . '::/64';
+        }
+        return $ip;
     }
 
     public static function isHttps()
@@ -224,6 +281,7 @@ class Token
     public static function make(array $payload, $ttl = 1200)
     {
         $payload['exp'] = time() + $ttl;
+        $payload['jti'] = bin2hex(random_bytes(8));
         $body = rtrim(strtr(base64_encode(Util::json($payload)), '+/', '-_'), '=');
         return $body . '.' . hash_hmac('sha256', $body, Util::secret());
     }
@@ -238,7 +296,7 @@ class Token
             return null;
         }
         $data = json_decode(base64_decode(strtr($parts[0], '-_', '+/')), true);
-        if (!is_array($data) || empty($data['exp']) || $data['exp'] < time()) {
+        if (!is_array($data) || empty($data['exp']) || $data['exp'] < time() || empty($data['jti']) || !ctype_xdigit((string) $data['jti'])) {
             return null;
         }
         return $data;
@@ -248,20 +306,24 @@ class Token
 /** Простое ограничение частоты на файлах. */
 class RateLimit
 {
-    /** Возвращает true, если действие разрешено (и засчитывает его). */
-    public static function hit($bucket, $key, $max, $window)
+    /**
+     * Возвращает true, если действие разрешено. При $count = true попытка засчитывается.
+     * Если хранилище недоступно, действие запрещается: без счётчика ограничение не работает.
+     */
+    public static function hit($bucket, $key, $max, $window, $count = true)
     {
         if ($max <= 0) {
             return true;
         }
+        $key = Util::rateKey((string) $key);
         $dir = Util::storageDir() . '/rl';
         if (!is_dir($dir) && !@mkdir($dir, 0700, true)) {
-            return true; // хранилище недоступно: не блокируем работу
+            return false;
         }
         $file = $dir . '/' . $bucket . '-' . substr(hash('sha256', $key . Util::secret()), 0, 24) . '.json';
         $fp = @fopen($file, 'c+');
         if (!$fp) {
-            return true;
+            return false;
         }
         flock($fp, LOCK_EX);
         $raw = stream_get_contents($fp);
@@ -277,7 +339,7 @@ class RateLimit
             }
         }
         $ok = count($fresh) < $max;
-        if ($ok) {
+        if ($ok && $count) {
             $fresh[] = $now;
         }
         ftruncate($fp, 0);
@@ -291,10 +353,28 @@ class RateLimit
         return $ok;
     }
 
+    /** Каждый модуль выполняется один раз на токен. Возвращает false, если уже выполнялся. */
+    public static function claimRun($jti, $module)
+    {
+        $dir = Util::storageDir() . '/rl';
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true)) {
+            return false;
+        }
+        $fp = @fopen($dir . '/run-' . preg_replace('/[^a-f0-9]/', '', (string) $jti) . '-' . preg_replace('/[^a-z]/', '', (string) $module) . '.lock', 'x');
+        if (!$fp) {
+            return false;
+        }
+        fclose($fp);
+        if (mt_rand(1, 50) === 1) {
+            self::cleanup($dir);
+        }
+        return true;
+    }
+
     private static function cleanup($dir)
     {
         $old = time() - 86400;
-        foreach ((array) @glob($dir . '/*.json') as $f) {
+        foreach (array_merge((array) @glob($dir . '/*.json'), (array) @glob($dir . '/*.lock')) as $f) {
             if (@filemtime($f) < $old) {
                 @unlink($f);
             }

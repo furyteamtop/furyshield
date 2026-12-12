@@ -31,6 +31,45 @@ class Net
      * Проверяет хост и возвращает [ip, ошибка].
      * Адрес определяется один раз, проверяется, и все соединения идут именно на него.
      */
+    /** Сети Cloudflare (https://www.cloudflare.com/ips/). */
+    private static $cloudflare = [
+        '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18', '108.162.192.0/18',
+        '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+        '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+        '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32',
+    ];
+
+    public static function isCloudflare($ip)
+    {
+        return self::ipInList($ip, self::$cloudflare);
+    }
+
+    /** Входит ли адрес в список адресов и сетей (CIDR), IPv4 и IPv6. */
+    public static function ipInList($ip, array $list)
+    {
+        $bin = @inet_pton((string) $ip);
+        if ($bin === false) {
+            return false;
+        }
+        foreach ($list as $cidr) {
+            $parts = explode('/', trim((string) $cidr), 2);
+            $net = @inet_pton($parts[0]);
+            if ($net === false || strlen($net) !== strlen($bin)) {
+                continue;
+            }
+            $bits = isset($parts[1]) ? (int) $parts[1] : strlen($net) * 8;
+            $bytes = intdiv($bits, 8);
+            $rem = $bits % 8;
+            if (substr($bin, 0, $bytes) !== substr($net, 0, $bytes)) {
+                continue;
+            }
+            if ($rem === 0 || (ord($bin[$bytes]) >> (8 - $rem)) === (ord($net[$bytes]) >> (8 - $rem))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static function resolveChecked($host)
     {
         $host = strtolower(trim((string) $host));
@@ -172,10 +211,19 @@ class Http
             $st['error'] = Lang::ui('err_port');
             return null;
         }
-        list($ip, $err) = Net::resolveChecked($host);
-        if (!$ip) {
-            $st['error'] = $err;
-            return null;
+        if (!empty($opts['pin_ip'])) {
+            // обращение к заданному адресу с именем сайта (проверка обхода CDN); адрес обязан быть публичным
+            $ip = (string) $opts['pin_ip'];
+            if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || (!Net::isPublicIp($ip) && !Config::get('allow_private_targets', false))) {
+                $st['error'] = 'bad ip';
+                return null;
+            }
+        } else {
+            list($ip, $err) = Net::resolveChecked($host);
+            if (!$ip) {
+                $st['error'] = $err;
+                return null;
+            }
         }
         $st['ip'] = $ip;
         $max = isset($opts['max_body']) ? (int) $opts['max_body'] : 600000;
@@ -242,6 +290,19 @@ class Http
         }
     }
 
+    /** С PHP 8.0 дескриптор освобождается сам, а с 8.5 вызов curl_close() объявлен устаревшим. */
+    private static function close($ch)
+    {
+        if (PHP_VERSION_ID < 80000) {
+            curl_close($ch);
+        }
+    }
+
+    private static function hid($ch)
+    {
+        return is_object($ch) ? spl_object_id($ch) : (int) $ch;
+    }
+
     /** Один запрос без перехода по редиректам. */
     public static function get($url, array $opts = [])
     {
@@ -252,7 +313,7 @@ class Http
         }
         curl_exec($ch);
         self::finish($ch, $st);
-        curl_close($ch);
+        self::close($ch);
         return $st;
     }
 
@@ -301,7 +362,7 @@ class Http
                     continue;
                 }
                 curl_multi_add_handle($mh, $ch);
-                $active[(int) $ch] = [$k, $ch];
+                $active[self::hid($ch)] = [$k, $ch];
             }
         };
         $fill();
@@ -311,7 +372,7 @@ class Http
             } while ($mrc === CURLM_CALL_MULTI_PERFORM);
             while ($info = curl_multi_info_read($mh)) {
                 $ch = $info['handle'];
-                $id = (int) $ch;
+                $id = self::hid($ch);
                 if (!isset($active[$id])) {
                     continue;
                 }
@@ -319,7 +380,7 @@ class Http
                 self::finish($ch, $states[$k], $info['result']);
                 $out[$k] = $states[$k];
                 curl_multi_remove_handle($mh, $ch);
-                curl_close($ch);
+                self::close($ch);
                 unset($active[$id]);
             }
             $fill();

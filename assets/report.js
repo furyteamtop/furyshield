@@ -64,6 +64,14 @@
   }
 
   /** Итоговый балл. Та же формула — в src/Scanner.php. */
+  /** Пояснение к оценке. Та же логика — в Scanner::score(). */
+  function verdict(result, ui) {
+    var c = result.counts;
+    var key = c.critical > 0 ? 'verdict_crit' : (c.high > 0 ? 'verdict_high' : (result.score < 75 ? 'verdict_many' : (c.medium + c.low > 0 ? 'verdict_some' : 'verdict_clean')));
+    var text = ui[key] || ui['verdict_' + result.grade] || '';
+    return String(text).replace('{n}', c.critical > 0 ? c.critical : c.high);
+  }
+
   function score(findings) {
     var weights = { critical: 30, high: 15, medium: 7, low: 2 };
     var counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0, ok: 0 };
@@ -181,7 +189,7 @@
     });
     root.appendChild(h('div', { 'class': 'fs-card fs-summary fs-grade-' + result.grade }, [
       ring(result, ui),
-      h('div', null, [h('p', { 'class': 'fs-verdict', text: ui['verdict_' + result.grade] }), chips])
+      h('div', null, [h('p', { 'class': 'fs-verdict', text: verdict(result, ui) }), chips])
     ]));
 
     if (opts.actions && opts.actions.length) {

@@ -14,6 +14,7 @@
   var errorBox = $('fs-error');
   var steps = $('fs-steps');
   var busy = false;
+  var verifyBox = $('fs-verify');
 
   // ── автор в подвале ──
   var card = R.authorCard(boot.author, ui);
@@ -28,6 +29,7 @@
       forms[k].hidden = k !== name;
     });
     showError('');
+    if (verifyBox) { hideVerify(); }
   }
   tabs.site.addEventListener('click', function () { selectTab('site'); });
   tabs.server.addEventListener('click', function () { selectTab('server'); });
@@ -74,11 +76,56 @@
     api(params).then(function (res) {
       if (!res.ok) {
         setBusy(false);
+        if (res.need_verify && res.verify) {
+          showVerify(params, res, !!verifyBox.firstChild);
+          return;
+        }
         showError(res.error || ui.err_network);
         return;
       }
+      hideVerify();
       run(res);
     });
+  }
+
+  function hideVerify() {
+    verifyBox.textContent = '';
+    verifyBox.hidden = true;
+  }
+
+  // ── подтверждение владения сайтом ──
+  function showVerify(params, res, retried) {
+    var v = res.verify;
+    var fill = function (text, host) { return String(text).replace('{host}', host); };
+    var pass = null;
+    var kids = [
+      h('h3', { text: fill(ui.verify_title, v.host) }),
+      h('p', { 'class': 'fs-note', text: ui.verify_intro }),
+      h('ol', null, [
+        h('li', null, [h('span', { text: ui.verify_file }), h('pre', { text: v.file + '\n' + v.code })]),
+        h('li', null, [h('span', { text: ui.verify_meta }), h('pre', { text: v.meta })]),
+        h('li', null, [h('span', { text: fill(ui.verify_txt, v.txt_host) }), h('pre', { text: v.txt })])
+      ]),
+      h('p', { 'class': 'fs-note', text: ui.verify_after })
+    ];
+    if (res.can_password) {
+      pass = h('input', { 'class': 'fs-input', type: 'password', autocomplete: 'current-password' });
+      kids.push(h('div', { 'class': 'fs-field' }, [h('label', { 'class': 'fs-label', text: ui.verify_pass }), pass]));
+    }
+    kids.push(h('div', { 'class': 'fs-row' }, [
+      h('button', { type: 'button', 'class': 'fs-btn', text: ui.verify_btn, onclick: function () {
+        if (busy) { return; }
+        var p = {};
+        Object.keys(params).forEach(function (k) { p[k] = params[k]; });
+        if (pass && pass.value) { p.password = pass.value; }
+        start(p);
+      } }),
+      h('button', { type: 'button', 'class': 'fs-btn-ghost', text: ui.verify_cancel, onclick: function () { hideVerify(); showError(''); } })
+    ]));
+    verifyBox.textContent = '';
+    kids.forEach(function (k) { verifyBox.appendChild(k); });
+    verifyBox.hidden = false;
+    showError(retried ? ui.verify_needed : '');
   }
 
   function run(session) {
@@ -151,6 +198,7 @@
 
   function reset() {
     reportBox.textContent = '';
+    hideVerify();
     home.hidden = false;
     $('fs-author').hidden = false;
     window.scrollTo(0, 0);

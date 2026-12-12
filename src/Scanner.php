@@ -82,6 +82,71 @@ class Scanner
         ]];
     }
 
+    /** Домен, на котором TXT-запись подтверждает владение всеми поддоменами. */
+    public static function baseDomain($host)
+    {
+        $labels = explode('.', strtolower(trim($host, '.')));
+        $n = count($labels);
+        if ($n <= 2 || filter_var($host, FILTER_VALIDATE_IP)) {
+            return strtolower($host);
+        }
+        $second = $labels[$n - 2];
+        $three = strlen($labels[$n - 1]) === 2 && in_array($second, ['co', 'com', 'net', 'org', 'gov', 'edu', 'ac', 'msk', 'spb'], true);
+        return implode('.', array_slice($labels, $three ? -3 : -2));
+    }
+
+    /**
+     * Подтверждение владения сайтом: файл, мета-тег или TXT-запись с кодом.
+     * Код зависит от установки FuryShield и домена, поэтому его нельзя подобрать заранее.
+     */
+    public static function ownership(array $t)
+    {
+        $host = $t['host'];
+        $base = self::baseDomain($host);
+        $code = 'fs-' . substr(hash_hmac('sha256', 'own|' . $base, Util::secret()), 0, 24);
+        $info = [
+            'ok'   => false,
+            'host' => $host,
+            'code' => $code,
+            'file' => $t['url'] . '/furyshield-verify.txt',
+            'meta' => '<meta name="furyshield-verify" content="' . $code . '">',
+            'txt'  => 'furyshield-verify=' . $code,
+            'txt_host' => $base,
+        ];
+        $res = Http::multi([
+            'f1' => [$t['url'] . '/furyshield-verify.txt', ['timeout' => 6, 'max_body' => 300]],
+            'f2' => [$t['url'] . '/.well-known/furyshield-verify.txt', ['timeout' => 6, 'max_body' => 300]],
+            'home' => [$t['url'] . '/', ['timeout' => 8, 'max_body' => 200000]],
+        ], 3);
+        foreach (['f1', 'f2'] as $k) {
+            if (!$res[$k]['error'] && $res[$k]['status'] === 200 && trim($res[$k]['body']) === $code) {
+                $info['ok'] = true;
+                return $info;
+            }
+        }
+        if (!$res['home']['error'] && $res['home']['status'] === 200
+            && preg_match_all('~<meta\b[^>]*>~i', (string) preg_replace('~<body\b.*~is', '', $res['home']['body']), $mm)) {
+            foreach ($mm[0] as $tag) {
+                if (stripos($tag, 'furyshield-verify') !== false && strpos($tag, $code) !== false) {
+                    $info['ok'] = true;
+                    return $info;
+                }
+            }
+        }
+        if (function_exists('dns_get_record') && !filter_var($host, FILTER_VALIDATE_IP)) {
+            foreach (array_unique([$host, $base]) as $name) {
+                foreach ((array) @dns_get_record($name, DNS_TXT) as $rec) {
+                    $txt = isset($rec['txt']) ? $rec['txt'] : (isset($rec['entries']) ? implode('', (array) $rec['entries']) : '');
+                    if (trim($txt) === $info['txt']) {
+                        $info['ok'] = true;
+                        return $info;
+                    }
+                }
+            }
+        }
+        return $info;
+    }
+
     public static function startServer($path = '')
     {
         $root = $path !== '' ? $path : (string) Config::get('server_scan_path', '');
@@ -147,7 +212,19 @@ class Scanner
             $score = min($score, 74);
         }
         $grade = $score >= 90 ? 'A' : ($score >= 75 ? 'B' : ($score >= 60 ? 'C' : ($score >= 40 ? 'D' : 'F')));
-        return ['score' => $score, 'grade' => $grade, 'counts' => $counts];
+        // пояснение зависит от находок, а не только от балла: оценку F могут дать и одни мелкие замечания
+        if ($counts['critical'] > 0) {
+            $verdict = ['verdict_crit', $counts['critical']];
+        } elseif ($counts['high'] > 0) {
+            $verdict = ['verdict_high', $counts['high']];
+        } elseif ($score < 75) {
+            $verdict = ['verdict_many', 0];
+        } elseif ($counts['medium'] + $counts['low'] > 0) {
+            $verdict = ['verdict_some', 0];
+        } else {
+            $verdict = ['verdict_clean', 0];
+        }
+        return ['score' => $score, 'grade' => $grade, 'counts' => $counts, 'verdict' => Lang::fmt(Lang::ui($verdict[0]), ['n' => $verdict[1]])];
     }
 
     /** Полная проверка одним вызовом (для командной строки и встраивания). */

@@ -70,7 +70,13 @@ class SiteHeaders
         if (preg_match('~PHP/(\d+\.\d+)\.(\d+)~i', $xpb, $pm)) {
             $phpVer = $pm[1] . '.' . $pm[2];
             $end = LocalPhp::eolTime($pm[1]);
-            if ($end !== null && $end < time()) {
+            $distroPkg = (bool) preg_match('~ubuntu|deb\d|\+deb|\.el\d~i', $xpb);
+            if ($end !== null && $end < time() && $distroPkg) {
+                // пакет дистрибутива: исправления выходят, пока поддерживается сама система
+                $f->add('php_distro_remote', ['version' => $phpVer, 'branch' => $pm[1]], 'X-Powered-By: ' . $xpb);
+            } elseif ($distroPkg) {
+                // по номеру версии пакета дистрибутива судить об уязвимостях нельзя
+            } elseif ($end !== null && $end < time()) {
                 $f->add('php_eol_remote', ['version' => $phpVer, 'branch' => $pm[1]], 'X-Powered-By: ' . $xpb);
             } elseif ($pv = VulnDb::php($phpVer)) {
                 $f->add('vuln_php', ['version' => $phpVer, 'fixed' => $pv['fixed'], 'cve' => $pv['cve'], 'date' => VulnDb::date()],

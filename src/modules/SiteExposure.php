@@ -181,7 +181,7 @@ class SiteExposure
         $homeBody = $pre['home']['error'] ? '' : (string) $pre['home']['body'];
         $srcCopy = $any('~<\?(php|=)\s~i');
         $plainCopy = function ($r) use ($soft404) {
-            return !$soft404 && !self::looksHtml($r['body']) && strlen($r['body']) > 20;
+            return !$soft404 && !self::looksHtml($r['body']) && strlen(trim($r['body'])) > 5;
         };
         $htmlCopy = function ($r) use ($soft404, $homeBody) {
             return !$soft404 && strlen($r['body']) > 200 && self::looksHtml($r['body'])
@@ -191,41 +191,120 @@ class SiteExposure
             return $archive($r) || $sql($r) || $plainCopy($r);
         };
 
-        $files = [];   // путь => true (со страниц сайта)
+        // Источники имён: ссылки главной страницы, sitemap.xml, пути из скриптов сайта
+        $files = [];   // файлы с расширением
+        $pages = [];   // страницы без расширения и папки
         $dirs = ['/' => true];
-        if ($homeBody !== '' && preg_match_all('~(?:href|src|action)\s*=\s*["\']([^"\'#\s>]+)~i', $homeBody, $lm)) {
-            foreach ($lm[1] as $u) {
-                $abs = Http::absolute($t['url'] . $t['path'], html_entity_decode($u));
-                $pu = $abs ? parse_url($abs) : null;
-                if (!$pu || empty($pu['host']) || empty($pu['path'])) {
-                    continue;
-                }
-                if (preg_replace('/^www\./', '', strtolower($pu['host'])) !== strtolower($host)) {
-                    continue;
-                }
-                $path = $pu['path'];
-                if (strlen($path) > 120 || strpos($path, '..') !== false || !preg_match('~^[\w\-./%@+]+$~', $path)) {
-                    continue;
-                }
-                if (preg_match('~\.(php|phtml|html?|js|css|json|xml|txt|inc)$~i', $path)) {
-                    $files[$path] = true;
-                }
-                $d = substr($path, 0, strrpos($path, '/') + 1);
-                if ($d !== '' && substr_count($d, '/') <= 5) {
+        $take = function ($u, $baseUrl) use (&$files, &$pages, &$dirs, $host) {
+            $abs = Http::absolute($baseUrl, html_entity_decode(trim($u)));
+            $pu = $abs ? parse_url($abs) : null;
+            if (!$pu || empty($pu['host']) || empty($pu['path'])) {
+                return;
+            }
+            if (preg_replace('/^www\./', '', strtolower($pu['host'])) !== strtolower($host)) {
+                return;
+            }
+            $path = $pu['path'];
+            if (strlen($path) > 140 || strpos($path, '..') !== false || !preg_match('~^[\w\-./%@+]+$~', $path)) {
+                return;
+            }
+            if (preg_match('~\.(php|phtml|html?|js|mjs|css|json|xml|txt|inc|zip|tgz|gz|rar|7z|csv|sql|yml|yaml|ini|conf|md)$~i', $path)) {
+                $files[$path] = true;
+            } elseif ($path !== '/' && !preg_match('~\.[a-z0-9]{2,5}$~i', $path)) {
+                $pages[rtrim($path, '/') . (substr($path, -1) === '/' ? '/' : '')] = true;
+            }
+            $d = substr($path, 0, strrpos($path, '/') + 1);
+            // сама папка и все папки выше неё
+            while ($d !== '' && $d !== '/') {
+                if (substr_count($d, '/') <= 6) {
                     $dirs[$d] = true;
+                }
+                $d = preg_replace('~[^/]+/$~', '', $d);
+            }
+        };
+        $homeUrl = $t['url'] . $t['path'];
+        $jsUrls = [];
+        if ($homeBody !== '' && preg_match_all('~(?:href|src|action|data-src)\s*=\s*["\']([^"\'#\s>]+)~i', $homeBody, $lm)) {
+            foreach ($lm[1] as $u) {
+                $take($u, $homeUrl);
+                if (preg_match('~\.m?js(\?|$)~i', $u) && count($jsUrls) < 4) {
+                    $abs = Http::absolute($homeUrl, html_entity_decode($u));
+                    if ($abs && preg_replace('/^www\./', '', strtolower((string) parse_url($abs, PHP_URL_HOST))) === strtolower($host) && !preg_match('~\.min\.|jquery|bootstrap|vendor~i', $abs)) {
+                        $jsUrls[] = $abs;
+                    }
                 }
             }
         }
-        // сначала PHP и HTML, затем остальное; минифицированные и библиотечные файлы — в конец
+        $src = ['sm' => [$t['url'] . '/sitemap.xml', ['timeout' => 8, 'max_body' => 500000]]];
+        foreach ($jsUrls as $i => $u) {
+            $src['js' . $i] = [$u, ['timeout' => 6, 'max_body' => 300000]];
+        }
+        $srcRes = Http::multi($src, 5);
+        $smBody = (!$srcRes['sm']['error'] && $srcRes['sm']['status'] === 200) ? (string) $srcRes['sm']['body'] : '';
+        // индекс карт сайта: читаем до трёх вложенных карт
+        if ($smBody !== '' && stripos($smBody, '<sitemapindex') !== false && preg_match_all('~<loc>\s*([^<\s]+)\s*</loc>~i', $smBody, $sm)) {
+            $sub = [];
+            foreach (array_slice($sm[1], 0, 3) as $i => $u) {
+                if (preg_replace('/^www\./', '', strtolower((string) parse_url($u, PHP_URL_HOST))) === strtolower($host)) {
+                    $sub['s' . $i] = [html_entity_decode($u), ['timeout' => 8, 'max_body' => 500000]];
+                }
+            }
+            $smBody = '';
+            foreach (Http::multi($sub, 3) as $r) {
+                if (!$r['error'] && $r['status'] === 200) {
+                    $smBody .= $r['body'];
+                }
+            }
+        }
+        if ($smBody !== '' && preg_match_all('~<loc>\s*([^<\s]+)\s*</loc>~i', $smBody, $sm)) {
+            foreach (array_slice($sm[1], 0, 2000) as $u) {
+                $take($u, $homeUrl);
+            }
+        }
+        // пути к данным, которые загружают скрипты: fetch('/api/changelog.json') и подобные
+        $scripts = $homeBody;
+        foreach ($srcRes as $k => $r) {
+            if ($k !== 'sm' && !$r['error'] && $r['status'] === 200) {
+                $scripts .= "\n" . $r['body'];
+            }
+        }
+        if (preg_match_all('~["\'`]((?:\.?/)?[\w\-][\w\-./]{1,90}\.(?:json|php|html?|zip|xml|txt|csv|js))(?:\?[^"\'`]*)?["\'`]~i', $scripts, $qm)) {
+            foreach (array_slice(array_unique($qm[1]), 0, 150) as $u) {
+                $take($u, $t['url'] . '/');
+            }
+        }
+
+        // сначала PHP, HTML, архивы и данные; библиотечные файлы — в конец; из каждого раздела понемногу
         $rank = function ($p) {
-            $r = preg_match('~\.(php|phtml|inc)$~i', $p) ? 0 : (preg_match('~\.html?$~i', $p) ? 1 : 2);
+            $r = preg_match('~\.(php|phtml|inc|zip|tgz|gz|rar|7z|sql)$~i', $p) ? 0 : (preg_match('~\.(html?|json|xml|csv|yml|yaml|ini|conf)$~i', $p) ? 1 : 2);
             return $r + (preg_match('~\.min\.|/(wp-includes|vendor|node_modules|bitrix/js)/~i', $p) ? 5 : 0);
         };
-        $fileList = array_keys($files);
-        usort($fileList, function ($x, $y) use ($rank) {
-            return $rank($x) - $rank($y) ?: strlen($x) - strlen($y);
-        });
-        $fileList = array_slice($fileList, 0, 14);
+        $spread = function (array $paths, $limit) use ($rank) {
+            usort($paths, function ($x, $y) use ($rank) {
+                return $rank($x) - $rank($y) ?: strlen($x) - strlen($y);
+            });
+            // по очереди из разных разделов сайта, чтобы один большой раздел (блог) не занял весь список
+            $groups = [];
+            foreach ($paths as $p) {
+                $seg = explode('/', ltrim($p, '/'));
+                $groups[count($seg) > 1 ? $seg[0] : ''][] = $p;
+            }
+            $out = [];
+            while ($groups && count($out) < $limit) {
+                foreach (array_keys($groups) as $g) {
+                    $out[] = array_shift($groups[$g]);
+                    if (!$groups[$g]) {
+                        unset($groups[$g]);
+                    }
+                    if (count($out) >= $limit) {
+                        break;
+                    }
+                }
+            }
+            return $out;
+        };
+        $fileList = $spread(array_keys($files), 40);
+        $pageList = $spread(array_keys($pages), 30);
 
         $copyChecks = [];
         $addCopy = function ($orig, array $suffixes) use (&$copyChecks, $srcCopy, $plainCopy, $htmlCopy) {
@@ -253,13 +332,27 @@ class SiteExposure
                     }, true];
                 } elseif ($isPhp) {
                     $copyChecks[$cand] = [$cand, 'exp_source_bak', $srcCopy, true];
+                } elseif (preg_match('~\.(zip|tgz|gz|rar|7z|sql)$~i', $orig)) {
+                    $copyChecks[$cand] = [$cand, 'exp_backup', $dataCopy, true];
                 } else {
                     $copyChecks[$cand] = [$cand, 'exp_file_bak', $isHtml ? $htmlCopy : $plainCopy, true];
                 }
             }
         };
         foreach ($fileList as $p0) {
-            $addCopy($p0, ['.bak', '~', '.old', '.orig', '.save', '=bak', '=_bak', '=-old']);
+            $addCopy($p0, ['.bak', '~', '.old', '.orig', '.save', '=bak']);
+        }
+        // страницы с «красивыми» адресами: /download → /download.html.bak, /blog/post/ → /blog/post/index.html.bak
+        foreach ($pageList as $p0) {
+            $bare = rtrim($p0, '/');
+            $addCopy($bare . '/index.html', ['.bak', '.old']);
+            $addCopy($bare . '/index.php', ['.bak']);
+            $addCopy($bare . '.html', ['.bak']);
+        }
+        foreach (array_unique(['backup', 'site', 'www', $host, $short]) as $n) {
+            foreach (['.zip.bak', '.zip.old', '.tar.gz.bak'] as $ext) {
+                $copyChecks['/' . $n . $ext] = ['/' . $n . $ext, 'exp_backup', $dataCopy, true];
+            }
         }
         // типовые имена в корне и в папках, найденных на странице
         $common = ['index.php', 'config.php', 'db.php', 'database.php', 'settings.php', 'connect.php', 'conn.php', 'config.inc.php',
@@ -295,12 +388,25 @@ class SiteExposure
         foreach ($checks as $c) {
             $have[$c[0]] = true;
         }
-        foreach (array_slice($copyChecks, 0, 260, true) as $cand => $c) {
+        foreach (array_slice($copyChecks, 0, 520, true) as $cand => $c) {
             if (!isset($have[$cand])) {
                 $checks[] = $c;
             }
         }
 
+        // скрытые служебные файлы в разделах сайта (расписания публикаций, журналы сборки)
+        $hiddenDirs = array_keys($dirs);
+        usort($hiddenDirs, function ($x, $y) {
+            return substr_count($x, '/') - substr_count($y, '/') ?: strcmp($x, $y);
+        });
+        $hiddenDirs = array_slice($hiddenDirs, 0, 12);
+        foreach ($hiddenDirs as $d) {
+            foreach (['.publish.log', '.schedule.tsv', '.deploy.log', '.build.log', '.debug.log', '.error.log'] as $n) {
+                if (!$soft404) {
+                    $checks[] = [$d . $n, 'exp_hidden_file', $plainCopy, true];
+                }
+            }
+        }
         $checks[] = ['/robots.txt', 'robots', $text('~^\s*(Disallow|Allow|User-agent)\s*:~mi'), false];
         $reqs = [];
         foreach ($checks as $i => $c) {

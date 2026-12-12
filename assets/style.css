@@ -259,3 +259,13 @@ li[data-state="wait"] .fs-step-name { color: var(--muted); }
   .fs-item > summary::after { display: none; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
+
+/* подтверждение владения сайтом */
+.fs-verify { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line, rgba(128,128,128,.25)); }
+.fs-verify h3 { margin: 0 0 6px; font-size: 1.1rem; }
+.fs-verify ol { margin: 0 0 12px; padding-left: 20px; }
+.fs-verify li { margin-bottom: 12px; }
+.fs-verify pre { margin: 6px 0 0; padding: 10px 12px; border-radius: 8px; background: rgba(128,128,128,.12); font-size: .88rem; white-space: pre-wrap; word-break: break-all; user-select: all; }
+.fs-verify .fs-row { gap: 10px; }
+
+.fs-verify .fs-row { margin-top: 12px; }

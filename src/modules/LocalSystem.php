@@ -2,6 +2,8 @@
 namespace FuryShield\Modules;
 
 use FuryShield\Findings;
+use FuryShield\Lang;
+use FuryShield\Sys;
 use FuryShield\Util;
 
 /**
@@ -34,9 +36,9 @@ class LocalSystem
             if (!$isRoot) {
                 self::cron($f);
                 self::sensitiveFiles($f);
-                self::privileges($f);
                 self::processes($f);
             }
+            self::privileges($f);
             self::accounts($f);
             self::suid($f);
             self::sysctl($f);
@@ -52,6 +54,12 @@ class LocalSystem
         }
         if (PHP_SAPI !== 'cli' && !Util::isHttps()) {
             $f->add('tool_no_https');
+        }
+        if (PHP_SAPI !== 'cli' && Util::behindUntrustedProxy()) {
+            $f->add('tool_proxy_untrusted', [], 'REMOTE_ADDR: ' . (isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : ''));
+        }
+        if (!Util::secretPersistent()) {
+            $f->add('tool_storage');
         }
         if (!$f->hasIssues()) {
             $f->add('sys_ok');
@@ -222,23 +230,28 @@ class LocalSystem
     /** Лишние права у пользователя, от имени которого работает сайт. */
     private static function privileges(Findings $f)
     {
-        $lines = [];
-        if (@is_writable('/var/run/docker.sock') || @is_writable('/run/docker.sock')) {
-            $lines[] = 'docker.sock — writable';
+        // проверяем пользователя, от имени которого работает сайт (а не того, кто запустил проверку из консоли)
+        $web = Sys::webUser();
+        if (!$web || $web['uid'] === 0) {
+            return;
         }
-        if (function_exists('posix_getgroups') && function_exists('posix_getgrgid')) {
-            foreach ((array) @posix_getgroups() as $gid) {
-                $g = @posix_getgrgid($gid);
-                if ($g && in_array($g['name'], ['docker', 'sudo', 'wheel', 'adm', 'lxd', 'disk', 'shadow', 'root'], true)) {
-                    $lines[] = 'group: ' . $g['name'];
-                }
+        $lines = [];
+        foreach (['/var/run/docker.sock', '/run/docker.sock'] as $sock) {
+            if (@file_exists($sock) && Sys::canWrite($sock, $web)) {
+                $lines[] = 'docker.sock — writable';
+                break;
+            }
+        }
+        foreach (Sys::groups() as $name => $g) {
+            if (in_array($g['gid'], $web['gids'], true) && in_array($name, ['docker', 'sudo', 'wheel', 'admin', 'adm', 'lxd', 'disk', 'shadow', 'root'], true)) {
+                $lines[] = 'group: ' . $name;
             }
         }
         if ($lines) {
-            $f->add('web_user_privileged', [], implode("\n", array_unique($lines)));
+            $f->add('web_user_privileged', [], $web['name'] . "\n" . implode("\n", array_unique($lines)));
         }
         foreach (['/var/log/nginx', '/var/log/apache2', '/var/log/httpd'] as $dir) {
-            if (@is_dir($dir) && @is_writable($dir)) {
+            if (@is_dir($dir) && Sys::canWrite($dir, $web)) {
                 $f->add('logs_writable', [], $dir);
                 break;
             }
@@ -302,6 +315,59 @@ class LocalSystem
         }
         if (count($login) > 1) {
             $f->add('login_users', ['count' => count($login)], implode(', ', array_slice($login, 0, 30)));
+        }
+
+        // ── кто может получить права администратора через sudo ──
+        $admins = [];
+        foreach (Sys::groups() as $gname => $g) {
+            if (in_array($gname, ['sudo', 'wheel', 'admin'], true)) {
+                foreach ($g['members'] as $m) {
+                    $admins[$m] = $gname;
+                }
+            }
+        }
+        $nopasswd = [];
+        foreach (array_merge(['/etc/sudoers'], (array) @glob('/etc/sudoers.d/*')) as $file) {
+            foreach ((array) @file($file, FILE_IGNORE_NEW_LINES) as $line) {
+                $line = trim((string) $line);
+                if ($line === '' || $line[0] === '#' || stripos($line, 'Defaults') === 0) {
+                    continue;
+                }
+                if (preg_match('~^(%?[\w.\-]+)\s+\S+\s*=.*NOPASSWD~', $line, $m)) {
+                    $nopasswd[] = $m[1] . '  (' . $file . ')';
+                } elseif (preg_match('~^([\w.\-]+)\s+ALL\s*=\s*\(?\s*ALL~', $line, $m) && $m[1] !== 'root') {
+                    $admins[$m[1]] = basename($file);
+                }
+            }
+        }
+        if ($nopasswd) {
+            $f->add('sudo_nopasswd', [], implode("\n", array_slice(array_unique($nopasswd), 0, 15)));
+        }
+        // служебные учётные записи (сайт, API, выкладка, боты) в sudo — лишний путь к правам root
+        $web = Sys::webUser();
+        $service = [];
+        $people = [];
+        foreach ($admins as $name => $via) {
+            $home = '';
+            foreach (Sys::users() as $u) {
+                if ($u['name'] === $name) {
+                    $home = $u['home'];
+                }
+            }
+            $looksService = ($web && $web['name'] === $name)
+                || preg_match('~(api|app|www|web|deploy|git|ftp|svc|service|bot|node|runner|jenkins|gitlab|ci|backup|test|tmp|temp|docker|nginx|apache|php|mysql|postgres|redis)~i', $name)
+                || ($home !== '' && strpos($home, '/home/') !== 0 && $home !== '/root');
+            if ($looksService) {
+                $service[] = $name . ' (' . $via . ')';
+            } else {
+                $people[] = $name . ' (' . $via . ')';
+            }
+        }
+        if ($service) {
+            $f->add('sudo_service_user', [], implode("\n", $service));
+        }
+        if ($people) {
+            $f->add('sudo_users', ['count' => count($people)], implode("\n", array_slice($people, 0, 20)));
         }
     }
 

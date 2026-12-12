@@ -3,6 +3,7 @@ namespace FuryShield\Modules;
 
 use FuryShield\Findings;
 use FuryShield\Lang;
+use FuryShield\Sys;
 use FuryShield\VulnDb;
 
 /** Локальный аудит: версия и настройки PHP. */
@@ -28,33 +29,28 @@ class LocalPhp
     {
         $branch = PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
         $p = ['version' => PHP_VERSION, 'branch' => $branch];
-        if (isset(self::$eol[$branch])) {
-            $end = strtotime(self::$eol[$branch]);
-            $p['date'] = date('d.m.Y', $end);
-            if ($end < time()) {
-                $f->add('php_eol', $p);
-            } elseif ($end < time() + 120 * 86400) {
-                $f->add('php_eol_soon', $p);
-            } else {
-                $f->add('php_supported', $p);
-            }
-        } elseif (version_compare($branch, '5.6', '<')) {
-            $p['date'] = '—';
+        $distro = Sys::phpFromDistro();
+        $os = $distro ? Sys::osSupport() : null;
+        $pv = VulnDb::php(PHP_VERSION);
+        // при найденной уязвимости «зелёную» находку о поддержке версии не показываем
+        $vulnShown = $pv && !$distro;
+        $end = isset(self::$eol[$branch]) ? strtotime(self::$eol[$branch]) : (version_compare($branch, '5.6', '<') ? 0 : null);
+        $p['date'] = $end ? date('d.m.Y', $end) : '—';
+
+        if ($end !== null && $end < time() && $os && $os['end'] > time()) {
+            // ветка закрыта на php.net, но пакет сопровождает дистрибутив до конца своей поддержки
+            $f->add('php_distro_supported', ['version' => PHP_VERSION, 'branch' => $branch, 'os' => $os['name'], 'date' => date('d.m.Y', $os['end'])]);
+        } elseif ($end !== null && $end < time()) {
             $f->add('php_eol', $p);
-        } else {
-            $p['date'] = '—';
+        } elseif ($end !== null && $end < time() + 120 * 86400 && !($os && $os['end'] > time() + 120 * 86400)) {
+            $f->add('php_eol_soon', $p);
+        } elseif (!$vulnShown) {
             $f->add('php_supported', $p);
         }
 
         // известные уязвимости в этой сборке PHP
-        if ($pv = VulnDb::php(PHP_VERSION)) {
+        if ($pv) {
             // пакеты дистрибутивов получают исправления без смены номера версии
-            $distro = (bool) preg_match('/ubuntu|deb|\.el\d|alpine/i', PHP_VERSION . (defined('PHP_EXTRA_VERSION') ? PHP_EXTRA_VERSION : ''));
-            $ini = (string) php_ini_loaded_file();
-            if (!$distro && (strpos($ini, '/etc/php/') === 0 || strpos($ini, '/etc/php.d') === 0 || strpos($ini, '/etc/php.ini') === 0
-                || strpos((string) PHP_BINARY, '/usr/bin/') === 0 || strpos((string) PHP_BINARY, '/usr/sbin/') === 0)) {
-                $distro = true;
-            }
             $vp = ['version' => PHP_VERSION, 'fixed' => $pv['fixed'], 'cve' => $pv['cve'], 'date' => VulnDb::date()];
             if ($distro) {
                 $f->add('vuln_php_distro', $vp);
@@ -63,44 +59,80 @@ class LocalPhp
             }
         }
 
-        $on = function ($name) {
-            $v = strtolower(trim((string) ini_get($name)));
-            return $v !== '' && $v !== '0' && $v !== 'off' && $v !== 'no' && $v !== 'false' && $v !== 'stderr';
+        // Настройки: из командной строки читаем конфигурацию PHP-FPM, а не консольного PHP
+        $fpm = Sys::fpmIni();
+        $cli = PHP_SAPI === 'cli';
+        $get = function ($name) use ($fpm) {
+            if ($fpm && array_key_exists($name, $fpm['values'])) {
+                return (string) $fpm['values'][$name];
+            }
+            return (string) ini_get($name);
         };
+        $on = function ($name) use ($get) {
+            $v = strtolower(trim($get($name)));
+            return $v !== '' && $v !== '0' && $v !== 'off' && $v !== 'no' && $v !== 'false' && $v !== 'none' && $v !== 'stderr';
+        };
+        // консольный PHP без конфигурации FPM: настройки сессий и вывода к сайту не относятся
+        $webCfg = !$cli || $fpm;
         $before = count($f->items);
 
-        if ($on('display_errors')) {
-            $f->add('php_display_errors');
-        }
-        if (!$on('log_errors')) {
-            $f->add('php_log_errors');
-        }
-        if ($on('expose_php')) {
-            $f->add('php_expose');
+        // Используются ли сессии PHP: если в коде сайта нет session_start(), находки о сессиях — только к сведению
+        $sessions = self::usesSessions(isset($t['root']) ? $t['root'] : '');
+        $sess = function ($id, array $params = [], $ev = '') use ($f, $sessions) {
+            if ($sessions) {
+                $f->add($id, $params, $ev);
+            } else {
+                $f->add($id, $params, trim($ev . "\n" . Lang::ui('note_no_sessions')), 'info');
+            }
+        };
+
+        if ($webCfg) {
+            if ($on('display_errors')) {
+                $f->add('php_display_errors');
+            }
+            if (!$on('log_errors')) {
+                $f->add('php_log_errors');
+            }
+            if ($on('expose_php')) {
+                $f->add('php_expose');
+            }
+            if (!$on('session.cookie_httponly')) {
+                $sess('php_sess_httponly');
+            }
+            if (!$on('session.use_strict_mode')) {
+                $sess('php_sess_strict');
+            }
+            if (trim($get('session.cookie_samesite')) === '') {
+                $sess('php_sess_samesite');
+            }
+            if (!$on('session.cookie_secure') && !$cli && \FuryShield\Util::isHttps()) {
+                $sess('php_sess_secure');
+            }
+            if (!$on('session.use_only_cookies') || $on('session.use_trans_sid')) {
+                $sess('php_sess_url');
+            }
+            $sp = trim($get('session.save_path'));
+            $spDir = $sp === '' ? sys_get_temp_dir() : preg_replace('/^.*;/', '', $sp);
+            if ($get('session.save_handler') === 'files' && in_array(rtrim($spDir, '/'), ['/tmp', '/var/tmp'], true)) {
+                $sess('php_sess_path', [], $spDir);
+            }
+            if ($on('display_startup_errors') && !$on('display_errors')) {
+                $f->add('php_display_errors');
+            }
+            if (trim($get('memory_limit')) === '-1') {
+                $f->add('php_memory_unlimited');
+            }
+            $gc = (int) $get('session.gc_maxlifetime');
+            $cl = (int) $get('session.cookie_lifetime');
+            if ($gc > 14 * 86400 || $cl > 30 * 86400) {
+                $sess('php_sess_long', ['days' => (int) floor(max($gc, $cl) / 86400)]);
+            }
+            if ($on('session.upload_progress.enabled') && $pv && $sessions) {
+                $f->add('php_upload_progress', ['date' => VulnDb::date()]);
+            }
         }
         if ($on('allow_url_include')) {
             $f->add('php_url_include');
-        }
-        if (!$on('session.cookie_httponly')) {
-            $f->add('php_sess_httponly');
-        }
-        if (!$on('session.use_strict_mode')) {
-            $f->add('php_sess_strict');
-        }
-        if (trim((string) ini_get('session.cookie_samesite')) === '') {
-            $f->add('php_sess_samesite');
-        }
-        if (!$on('session.cookie_secure') && \FuryShield\Util::isHttps()) {
-            $f->add('php_sess_secure');
-        }
-
-        if (!$on('session.use_only_cookies') || $on('session.use_trans_sid')) {
-            $f->add('php_sess_url');
-        }
-        $sp = trim((string) ini_get('session.save_path'));
-        $spDir = $sp === '' ? sys_get_temp_dir() : preg_replace('/^.*;/', '', $sp);
-        if (ini_get('session.save_handler') === 'files' && in_array(rtrim($spDir, '/'), ['/tmp', '/var/tmp'], true)) {
-            $f->add('php_sess_path', [], $spDir);
         }
         if ($on('allow_url_fopen')) {
             $f->add('php_url_fopen');
@@ -108,14 +140,9 @@ class LocalPhp
         if ($on('enable_dl')) {
             $f->add('php_enable_dl');
         }
-        if ($on('display_startup_errors') && !$on('display_errors')) {
-            $f->add('php_display_errors');
-        }
-        if (extension_loaded('xdebug')) {
+        $xdebug = $fpm ? (bool) @glob(dirname(explode(' + ', $fpm['source'])[0]) . '/conf.d/*xdebug*.ini') : extension_loaded('xdebug');
+        if ($xdebug) {
             $f->add('php_xdebug');
-        }
-        if (trim((string) ini_get('memory_limit')) === '-1' && PHP_SAPI !== 'cli') {
-            $f->add('php_memory_unlimited');
         }
         $bytes = function ($v) {
             $v = trim((string) $v);
@@ -123,43 +150,73 @@ class LocalPhp
             $u = strtolower(substr($v, -1));
             return $n * ($u === 'g' ? 1073741824 : ($u === 'm' ? 1048576 : ($u === 'k' ? 1024 : 1)));
         };
-        if ($bytes(ini_get('post_max_size')) > 100 * 1048576 || trim((string) ini_get('post_max_size')) === '0') {
-            $f->add('php_post_large', ['value' => ini_get('post_max_size')]);
+        if ($webCfg && ($bytes($get('post_max_size')) > 100 * 1048576 || trim($get('post_max_size')) === '0')) {
+            $f->add('php_post_large', ['value' => $get('post_max_size')]);
         }
         if ($on('mysqli.allow_local_infile')) {
             $f->add('php_local_infile');
         }
-        if ($on('session.upload_progress.enabled') && VulnDb::php(PHP_VERSION)) {
-            $f->add('php_upload_progress', ['date' => VulnDb::date()]);
-        }
-        if (PHP_SAPI !== 'cli' && ini_get('cgi.fix_pathinfo') === '1' && !empty($_SERVER['SERVER_SOFTWARE']) && stripos($_SERVER['SERVER_SOFTWARE'], 'nginx') !== false) {
+        if (!$cli && ini_get('cgi.fix_pathinfo') === '1' && !empty($_SERVER['SERVER_SOFTWARE']) && stripos($_SERVER['SERVER_SOFTWARE'], 'nginx') !== false) {
             $f->add('php_fix_pathinfo');
         }
 
-        $gc = (int) ini_get('session.gc_maxlifetime');
-        $cl = (int) ini_get('session.cookie_lifetime');
-        if ($gc > 14 * 86400 || $cl > 30 * 86400) {
-            $f->add('php_sess_long', ['days' => (int) floor(max($gc, $cl) / 86400)]);
-        }
-
-        $disabled = array_filter(array_map('trim', explode(',', (string) ini_get('disable_functions'))));
+        $disabled = array_filter(array_map('trim', explode(',', $get('disable_functions'))));
         $danger = [];
         foreach (['exec', 'system', 'shell_exec', 'passthru', 'proc_open', 'popen'] as $fn) {
-            if (function_exists($fn) && !in_array($fn, $disabled, true)) {
+            if (($fpm || function_exists($fn)) && !in_array($fn, $disabled, true)) {
                 $danger[] = $fn;
             }
         }
         if ($danger) {
             $f->add('php_danger_funcs', [], implode(', ', $danger));
         }
-        if (trim((string) ini_get('open_basedir')) === '') {
+        if (trim($get('open_basedir')) === '') {
             $f->add('php_open_basedir');
         }
 
         if (count($f->items) === $before) {
             $f->add('php_config_ok');
         }
-        $note = PHP_SAPI === 'cli' ? Lang::ui('note_php_cli') : '';
+        if ($fpm) {
+            $note = Lang::fmt(Lang::ui('note_php_ini'), ['source' => $fpm['source']]);
+        } elseif ($cli) {
+            $note = Lang::ui('note_php_cli');
+        } else {
+            $note = Lang::fmt(Lang::ui('note_php_ini'), ['source' => (string) php_ini_loaded_file() . ' (' . PHP_SAPI . ')']);
+        }
         return ['status' => 'done', 'note' => $note];
+    }
+
+    /** Есть ли в коде сайта вызов session_start(). При сомнении (много файлов, нет доступа) считаем, что есть. */
+    private static function usesSessions($root)
+    {
+        if ($root === '' || !@is_dir($root) || !@is_readable($root)) {
+            return true;
+        }
+        $deadline = microtime(true) + 6;
+        $seen = 0;
+        try {
+            $it = new \RecursiveIteratorIterator(new \RecursiveCallbackFilterIterator(
+                new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS),
+                function ($cur) {
+                    return !($cur->isDir() && in_array($cur->getFilename(), ['node_modules', '.git', 'cache', 'storage', 'uploads'], true));
+                }
+            ), \RecursiveIteratorIterator::LEAVES_ONLY, \RecursiveIteratorIterator::CATCH_GET_CHILD);
+            foreach ($it as $file) {
+                if (!preg_match('~\.(php|phtml|inc)$~i', $file->getFilename())) {
+                    continue;
+                }
+                if (++$seen > 8000 || microtime(true) > $deadline) {
+                    return true;
+                }
+                $src = (string) @file_get_contents($file->getPathname(), false, null, 0, 400000);
+                if (strpos($src, 'session_start') !== false || strpos($src, 'session_set_save_handler') !== false) {
+                    return true;
+                }
+            }
+        } catch (\Exception $e) {
+            return true;
+        }
+        return $seen > 0 ? false : true;
     }
 }

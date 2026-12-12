@@ -48,7 +48,12 @@ class SiteTls
             $f->add('cert_expiring', ['date' => $date, 'days' => $days]);
         }
         if (!self::nameMatches($host, $names)) {
-            $f->add('cert_host_mismatch', ['host' => $host], implode(', ', array_slice($names, 0, 12)));
+            if (filter_var($host, FILTER_VALIDATE_IP)) {
+                // при обращении по IP-адресу сертификат и не должен совпадать: он выдан на домен
+                $f->add('cert_ip_target', ['host' => $host], implode(', ', array_slice($names, 0, 12)));
+            } else {
+                $f->add('cert_host_mismatch', ['host' => $host], implode(', ', array_slice($names, 0, 12)));
+            }
             $problem = true;
         }
         if (!$problem && self::caStoreAvailable()) {
@@ -82,7 +87,8 @@ class SiteTls
             }
         }
         if ($legacy) {
-            $f->add('tls_legacy', ['protos' => implode(', ', $legacy)]);
+            // за Cloudflare старые протоколы принимает его граница, а не сервер: настройка делается там
+            $f->add(!empty($t['ip']) && \FuryShield\Net::isCloudflare($t['ip']) ? 'tls_legacy_cloudflare' : 'tls_legacy', ['protos' => implode(', ', $legacy)]);
         } else {
             $f->add('tls_modern', ['proto' => str_replace('TLSv', 'TLS ', (string) $probe['protocol'])], (string) $probe['cipher']);
         }

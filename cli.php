@@ -69,7 +69,7 @@ foreach ($report['modules'] as $m) {
         echo $c('90', "\n" . $m['title'] . ': ' . $ui['step_' . $m['status']] . ($m['note'] ? ' — ' . $m['note'] : '')) . "\n";
     }
 }
-echo "\n" . $c('1', $ui['grade_label'] . ': ' . $report['grade'] . ' (' . $report['score'] . ' ' . $ui['score_of'] . ')') . ' — ' . $ui['verdict_' . $report['grade']] . "\n";
+echo "\n" . $c('1', $ui['grade_label'] . ': ' . $report['grade'] . ' (' . $report['score'] . ' ' . $ui['score_of'] . ')') . ' — ' . \FuryShield\Scanner::score($report['findings'])['verdict'] . "\n";
 
 if (isset($opts['json']) && $opts['json'] !== true) {
     file_put_contents($opts['json'], json_encode($report, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE));

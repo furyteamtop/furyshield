@@ -70,6 +70,9 @@ $logo = '<svg viewBox="0 0 32 32" class="fs-logo" aria-hidden="true"><path class
         <button type="button" role="tab" id="fs-tab-server" aria-selected="false" aria-controls="fs-form-server"><?= $e($ui['tab_server']) ?></button>
       </div>
 
+<?php if (!Util::secretPersistent()): ?>
+      <p class="fs-error"><?= $code($ui['err_storage']) ?></p>
+<?php endif; ?>
       <form id="fs-form-site" role="tabpanel" aria-labelledby="fs-tab-site" novalidate>
 <?php if ($siteLocked && !$serverEnabled): ?>
         <p class="fs-note"><?= $code($ui['server_disabled']) ?></p>
@@ -103,6 +106,7 @@ $logo = '<svg viewBox="0 0 32 32" class="fs-logo" aria-hidden="true"><path class
 <?php endif; ?>
       </form>
 
+      <div id="fs-verify" class="fs-verify" hidden></div>
       <div id="fs-error" class="fs-error" role="alert" hidden></div>
     </div>
 
