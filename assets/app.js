@@ -176,7 +176,7 @@
   function finish(report) {
     var result = R.score(report.findings);
     report.score = result.score;
-    report.grade = result.grade;
+    report.level = result.level;
     report.counts = result.counts;
     setTimeout(function () {
       progress.hidden = true;

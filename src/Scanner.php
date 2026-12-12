@@ -190,7 +190,7 @@ class Scanner
         return ['module' => $module, 'title' => Lang::module($module), 'status' => $status, 'note' => $note, 'findings' => $f->items];
     }
 
-    /** Итоговый балл. Та же формула продублирована в assets/report.js. */
+    /** Защищённость в процентах (0–100). Та же формула продублирована в assets/report.js. */
     public static function score(array $findings)
     {
         $weights = ['critical' => 30, 'high' => 15, 'medium' => 7, 'low' => 2];
@@ -211,8 +211,9 @@ class Scanner
         } elseif ($counts['high'] > 0) {
             $score = min($score, 74);
         }
-        $grade = $score >= 90 ? 'A' : ($score >= 75 ? 'B' : ($score >= 60 ? 'C' : ($score >= 40 ? 'D' : 'F')));
-        // пояснение зависит от находок, а не только от балла: оценку F могут дать и одни мелкие замечания
+        // уровень нужен только для цвета в отчёте; оценка показывается в процентах
+        $level = $score >= 75 ? 'good' : ($score >= 60 ? 'mid' : ($score >= 40 ? 'weak' : 'bad'));
+        // пояснение зависит от находок, а не только от балла: низкий процент могут дать и одни мелкие замечания
         if ($counts['critical'] > 0) {
             $verdict = ['verdict_crit', $counts['critical']];
         } elseif ($counts['high'] > 0) {
@@ -224,7 +225,7 @@ class Scanner
         } else {
             $verdict = ['verdict_clean', 0];
         }
-        return ['score' => $score, 'grade' => $grade, 'counts' => $counts, 'verdict' => Lang::fmt(Lang::ui($verdict[0]), ['n' => $verdict[1]])];
+        return ['score' => $score, 'level' => $level, 'counts' => $counts, 'verdict' => Lang::fmt(Lang::ui($verdict[0]), ['n' => $verdict[1]])];
     }
 
     /** Полная проверка одним вызовом (для командной строки и встраивания). */

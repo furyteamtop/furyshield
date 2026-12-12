@@ -113,7 +113,7 @@ php cli.php server --path=/var/www/site --html=report.html
 require '/path/to/furyshield/src/bootstrap.php';
 
 $report = \FuryShield\Scanner::full('site', 'example.com');
-// $report['grade'], $report['score'], $report['counts'], $report['findings'] …
+// $report['score'] (защищённость в процентах, 0–100), $report['verdict'], $report['counts'], $report['findings'] …
 $html = \FuryShield\Scanner::standaloneHtml($report);   // готовый HTML-файл отчёта
 ```
 

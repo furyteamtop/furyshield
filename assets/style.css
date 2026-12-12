@@ -160,12 +160,12 @@ li[data-state="wait"] .fs-step-name { color: var(--muted); }
 .fs-ring .fs-ring-track { stroke: var(--soft); }
 .fs-ring .fs-ring-value { stroke: var(--grade); stroke-linecap: round; }
 .fs-ring-label { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
-.fs-ring-label b { font-size: 2.9rem; line-height: 1; color: var(--grade); letter-spacing: -.02em; }
+.fs-ring-label b { font-size: 2.1rem; line-height: 1; color: var(--grade); letter-spacing: -.02em; }
 .fs-ring-label span { font-size: .78rem; color: var(--muted); margin-top: 4px; }
-.fs-grade-A, .fs-grade-B { --grade: var(--ok); }
-.fs-grade-C { --grade: var(--medium); }
-.fs-grade-D { --grade: var(--high); }
-.fs-grade-F { --grade: var(--critical); }
+.fs-level-good { --grade: var(--ok); }
+.fs-level-mid { --grade: var(--medium); }
+.fs-level-weak { --grade: var(--high); }
+.fs-level-bad { --grade: var(--critical); }
 .fs-verdict { font-size: 1.15rem; font-weight: 600; line-height: 1.4; margin: 0 0 12px; }
 .fs-chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .fs-chip { display: inline-flex; align-items: center; gap: 7px; border-radius: 999px; padding: 4px 12px 4px 10px; font-size: .86rem; font-weight: 600; background: var(--sev-bg); color: var(--sev); }

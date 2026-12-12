@@ -68,7 +68,7 @@
   function verdict(result, ui) {
     var c = result.counts;
     var key = c.critical > 0 ? 'verdict_crit' : (c.high > 0 ? 'verdict_high' : (result.score < 75 ? 'verdict_many' : (c.medium + c.low > 0 ? 'verdict_some' : 'verdict_clean')));
-    var text = ui[key] || ui['verdict_' + result.grade] || '';
+    var text = ui[key] || '';
     return String(text).replace('{n}', c.critical > 0 ? c.critical : c.high);
   }
 
@@ -83,14 +83,15 @@
     var s = Math.max(0, 100 - penalty);
     if (counts.critical > 0) { s = Math.min(s, 39); }
     else if (counts.high > 0) { s = Math.min(s, 74); }
-    var grade = s >= 90 ? 'A' : s >= 75 ? 'B' : s >= 60 ? 'C' : s >= 40 ? 'D' : 'F';
-    return { score: s, grade: grade, counts: counts };
+    // уровень нужен только для цвета; оценка показывается в процентах
+    var level = s >= 75 ? 'good' : s >= 60 ? 'mid' : s >= 40 ? 'weak' : 'bad';
+    return { score: s, level: level, counts: counts };
   }
 
   function ring(result, ui) {
     var r = 52;
     var len = 2 * Math.PI * r;
-    var s = svg('svg', { viewBox: '0 0 120 120', role: 'img', 'aria-label': ui.grade_label + ' ' + result.grade + ', ' + result.score + ' ' + ui.score_of });
+    var s = svg('svg', { viewBox: '0 0 120 120', role: 'img', 'aria-label': ui.grade_label + ' ' + result.score + '%' });
     s.appendChild(svg('circle', { 'class': 'fs-ring-track', cx: 60, cy: 60, r: r }));
     s.appendChild(svg('circle', {
       'class': 'fs-ring-value', cx: 60, cy: 60, r: r,
@@ -98,7 +99,7 @@
     }));
     return h('div', { 'class': 'fs-ring' }, [
       s,
-      h('div', { 'class': 'fs-ring-label' }, [h('b', { text: result.grade }), h('span', { text: result.score + ' ' + ui.score_of })])
+      h('div', { 'class': 'fs-ring-label' }, [h('b', { text: result.score + '%' }), h('span', { text: ui.score_of })])
     ]);
   }
 
@@ -187,7 +188,7 @@
       var n = result.counts[s];
       chips.appendChild(h('span', { 'class': 'fs-chip fs-sev-' + s + (n ? '' : ' fs-zero') }, [h('b', { text: String(n) }), ui['sev_' + s]]));
     });
-    root.appendChild(h('div', { 'class': 'fs-card fs-summary fs-grade-' + result.grade }, [
+    root.appendChild(h('div', { 'class': 'fs-card fs-summary fs-level-' + result.level }, [
       ring(result, ui),
       h('div', null, [h('p', { 'class': 'fs-verdict', text: verdict(result, ui) }), chips])
     ]));
